@@ -511,19 +511,29 @@ static void sprd_musb_remove(struct platform_device *pdev)
 static int sprd_musb_suspend(struct device *dev)
 {
 	struct sprd_glue *glue = dev_get_drvdata(dev);
+	int ret = 0;
 
-	if (!glue->musb || glue->role == USB_ROLE_NONE)
-		return 0;
+	if (glue->musb && glue->role != USB_ROLE_NONE) {
+		glue->role_suspended = glue->role;
+		ret = sprd_otg_switch_set(glue, USB_ROLE_NONE);
+		if (ret)
+			return ret;
+	}
 
-	glue->role_suspended = glue->role;
+	clk_disable_unprepare(glue->clk);
 
-	return sprd_otg_switch_set(glue, USB_ROLE_NONE);
+	return 0;
 }
 
 static int sprd_musb_resume(struct device *dev)
 {
 	struct sprd_glue *glue = dev_get_drvdata(dev);
 	enum usb_role role = glue->role_suspended;
+	int ret;
+
+	ret = clk_prepare_enable(glue->clk);
+	if (ret)
+		return ret;
 
 	if (role == USB_ROLE_NONE)
 		return 0;
