@@ -692,10 +692,19 @@ static struct clk_hw_onecell_data ums512_ap_clk_hws = {
 	.num	= CLK_AP_CLK_NUM,
 };
 
+static const u32 ums512_ap_clk_save_regs[] = {
+	0x20, 0x24, 0x28, 0x2c, 0x30, 0x34, 0x38, 0x3c,
+	0x40, 0x44, 0x48, 0x4c, 0x50, 0x54, 0x58, 0x5c,
+	0x60, 0x64, 0x68, 0x80, 0x88, 0x90, 0x98, 0x9c,
+	0xa0, 0xa4, 0xa8, 0xac, 0xb0, 0xb4,
+};
+
 static struct sprd_clk_desc ums512_ap_clk_desc = {
 	.clk_clks	= ums512_ap_clks,
 	.num_clk_clks	= ARRAY_SIZE(ums512_ap_clks),
 	.hw_clks	= &ums512_ap_clk_hws,
+	.save_regs	= ums512_ap_clk_save_regs,
+	.num_save_regs	= ARRAY_SIZE(ums512_ap_clk_save_regs),
 };
 
 /* aon apb clks */
@@ -1752,10 +1761,16 @@ static struct clk_hw_onecell_data ums512_gpu_clk_hws = {
 	.num	= CLK_GPU_CLK_NUM,
 };
 
+static const u32 ums512_gpu_clk_save_regs[] = {
+	0x04, 0x08, 0x0c,
+};
+
 static struct sprd_clk_desc ums512_gpu_clk_desc = {
 	.clk_clks	= ums512_gpu_clk,
 	.num_clk_clks	= ARRAY_SIZE(ums512_gpu_clk),
 	.hw_clks	= &ums512_gpu_clk_hws,
+	.save_regs	= ums512_gpu_clk_save_regs,
+	.num_save_regs	= ARRAY_SIZE(ums512_gpu_clk_save_regs),
 };
 
 /* mm clocks */

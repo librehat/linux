@@ -49,6 +49,16 @@ int sprd_clk_regmap_init(struct platform_device *pdev,
 	struct regmap_config reg_config = sprdclk_regmap_config;
 
 	data = devm_kzalloc(&pdev->dev, sizeof(*data), GFP_KERNEL);
+	if (!data)
+		return -ENOMEM;
+
+	data->desc = desc;
+	if (desc->num_save_regs > 0) {
+		data->saved_vals = devm_kcalloc(dev, desc->num_save_regs,
+						sizeof(u32), GFP_KERNEL);
+		if (!data->saved_vals)
+			return -ENOMEM;
+	}
 
 	if (of_property_present(node, "sprd,syscon")) {
 		regmap = syscon_regmap_lookup_by_phandle(node, "sprd,syscon");
@@ -123,6 +133,24 @@ int sprd_clk_probe(struct device *dev, struct clk_hw_onecell_data *clkhw)
 }
 EXPORT_SYMBOL_GPL(sprd_clk_probe);
 
+static void __maybe_unused sprd_clk_save_regs(struct sprd_clk_drvdata *data)
+{
+	unsigned int i;
+
+	for (i = 0; i < data->desc->num_save_regs; i++)
+		regmap_read(data->regmap, data->desc->save_regs[i],
+			    &data->saved_vals[i]);
+}
+
+static void __maybe_unused sprd_clk_restore_regs(struct sprd_clk_drvdata *data)
+{
+	unsigned int i;
+
+	for (i = 0; i < data->desc->num_save_regs; i++)
+		regmap_write(data->regmap, data->desc->save_regs[i],
+			     data->saved_vals[i]);
+}
+
 static int __maybe_unused sprd_clk_suspend(struct device *dev)
 {
 	struct sprd_clk_drvdata *data = dev_get_drvdata(dev);
@@ -146,8 +174,39 @@ static int __maybe_unused sprd_clk_resume(struct device *dev)
 	return 0;
 }
 
-EXPORT_GPL_RUNTIME_DEV_PM_OPS(sprd_clk_pm_ops, sprd_clk_suspend,
-			      sprd_clk_resume, NULL);
+static int __maybe_unused sprd_clk_suspend_noirq(struct device *dev)
+{
+	struct sprd_clk_drvdata *data = dev_get_drvdata(dev);
+
+	if (data->saved_vals && !pm_runtime_status_suspended(dev)) {
+		sprd_clk_save_regs(data);
+		data->regs_saved = true;
+	}
+
+	return pm_runtime_force_suspend(dev);
+}
+
+static int __maybe_unused sprd_clk_resume_noirq(struct device *dev)
+{
+	struct sprd_clk_drvdata *data = dev_get_drvdata(dev);
+	int ret;
+
+	ret = pm_runtime_force_resume(dev);
+	if (ret)
+		return ret;
+
+	if (data->regs_saved) {
+		sprd_clk_restore_regs(data);
+		data->regs_saved = false;
+	}
+
+	return 0;
+}
+
+EXPORT_GPL_DEV_PM_OPS(sprd_clk_pm_ops) = {
+	RUNTIME_PM_OPS(sprd_clk_suspend, sprd_clk_resume, NULL)
+	NOIRQ_SYSTEM_SLEEP_PM_OPS(sprd_clk_suspend_noirq, sprd_clk_resume_noirq)
+};
 
 MODULE_DESCRIPTION("Spreadtrum clock infrastructure");
 MODULE_LICENSE("GPL v2");
