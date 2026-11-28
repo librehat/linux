@@ -380,6 +380,12 @@
 		height-mm = <225>;
 		rotation = <90>;
 		sprd,boot-framebuffer = <&framebuffer0>;
+		sprd,ap-ahb = <&ap_ahb_regs>;
+		sprd,pmu-apb = <&pmu_apb_regs>;
+		sprd,anlg-phy-g1 = <&anlg_phy_g1_regs>;
+		reset-gpios = <&ap_gpio 50 GPIO_ACTIVE_HIGH>;
+		avdd-gpios = <&ap_gpio 139 GPIO_ACTIVE_HIGH>;
+		avee-gpios = <&ap_gpio 138 GPIO_ACTIVE_HIGH>;
 	};
 };
 

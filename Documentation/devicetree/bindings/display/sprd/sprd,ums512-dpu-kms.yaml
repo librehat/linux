@@ -44,6 +44,24 @@ properties:
   sprd,boot-framebuffer:
     $ref: /schemas/types.yaml#/definitions/phandle
 
+  sprd,ap-ahb:
+    $ref: /schemas/types.yaml#/definitions/phandle
+
+  sprd,pmu-apb:
+    $ref: /schemas/types.yaml#/definitions/phandle
+
+  sprd,anlg-phy-g1:
+    $ref: /schemas/types.yaml#/definitions/phandle
+
+  reset-gpios:
+    maxItems: 1
+
+  avdd-gpios:
+    maxItems: 1
+
+  avee-gpios:
+    maxItems: 1
+
 required:
   - compatible
   - reg
