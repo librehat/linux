@@ -27,12 +27,17 @@ struct sprd_clk_desc {
 	struct sprd_reset_map		*resets;
 	unsigned long			num_resets;
 	bool				need_regcache;
+	const u32			*save_regs;
+	unsigned int			num_save_regs;
 };
 
 struct sprd_clk_drvdata {
-	struct regmap	*regmap;
-	struct clk	*gate_clk;
-	bool		cache_enabled;
+	struct regmap			*regmap;
+	struct clk			*gate_clk;
+	const struct sprd_clk_desc	*desc;
+	u32				*saved_vals;
+	bool				regs_saved;
+	bool				cache_enabled;
 };
 
 static inline struct sprd_clk_common *
