@@ -373,6 +373,12 @@
 			};
 		};
 
+		anlg_phy_g1_regs: syscon@323a0000 {
+			compatible = "sprd,ums512-glbregs", "syscon",
+				     "simple-mfd";
+			reg = <0 0x323a0000 0 0x1000>;
+		};
+
 		anlg_phy_g2_regs: syscon@323b0000 {
 			compatible = "sprd,ums512-glbregs", "syscon",
 				     "simple-mfd";
