@@ -117,6 +117,10 @@ static int sprd_hsphy_power_on(struct phy *phy)
 
 	dev_dbg(hsphy->dev, "%s()\n", __func__);
 
+	if (hsphy->data->cgm_reg1)
+		regmap_set_bits(hsphy->aon_apb, hsphy->data->cgm_reg1,
+				BIT_AON_APB_CGM_OTG_REF_EN);
+
 	regmap_clear_bits(hsphy->ana_regs, hsphy->data->pll_reg,
 			  BIT_ANLG_USB20_ISO_SW_EN);
 	regmap_clear_bits(hsphy->ana_regs, hsphy->data->pd_reg,
@@ -154,6 +158,10 @@ static int sprd_hsphy_power_off(struct phy *phy)
 			BIT_ANLG_USB20_ISO_SW_EN);
 	regmap_set_bits(hsphy->ana_regs, hsphy->data->pd_reg,
 			BIT_ANLG_USB20_PS_PD_L | BIT_ANLG_USB20_PS_PD_S);
+
+	if (hsphy->data->cgm_reg1)
+		regmap_clear_bits(hsphy->aon_apb, hsphy->data->cgm_reg1,
+				  BIT_AON_APB_CGM_OTG_REF_EN);
 
 	return 0;
 }
