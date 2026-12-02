@@ -340,9 +340,22 @@
 	dr_mode = "peripheral";
 };
 
-/* Novatek NT36523B TDDI Touchscreen on SPI2 (0x70a00000 CS 1) */
+/* Touchscreens on SPI2 (0x70a00000): Himax HX83102E (CS 0) & Novatek NT36523B (CS 1) */
 &spi2 {
 	status = "okay";
+
+	touchscreen@0 {
+		compatible = "himax,hx83102e-spi";
+		reg = <0>;
+		spi-max-frequency = <9600000>;
+		spi-cpol;
+		spi-cpha;
+		interrupt-parent = <&eic_async>;
+		interrupts = <0 IRQ_TYPE_EDGE_FALLING>;
+		reset-gpios = <&ap_gpio 145 GPIO_ACTIVE_LOW>;
+		touchscreen-size-x = <1200>;
+		touchscreen-size-y = <1920>;
+	};
 
 	touchscreen@1 {
 		compatible = "novatek,NVT-ts-spi-a8";
