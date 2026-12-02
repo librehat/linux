@@ -100,6 +100,7 @@ MODULE_PARM_DESC(full_poweroff, "Power off DPU, DSI, D-PHY, clocks, and panel du
 #define REG_DPU_INT_EN		0x1e0
 #define REG_DPU_INT_CLR		0x1e4
 #define REG_DPU_INT_STS		0x1e8
+#define REG_DPU_INT_RAW		0x1ec
 #define REG_DPI_CTRL		0x1f0
 #define REG_DPI_H_TIMING	0x1f4
 #define REG_DPI_V_TIMING	0x1f8
@@ -1429,7 +1430,7 @@ static void dpu_hw_power_off_locked(struct ums512_dpu *dpu)
 
 	writel(INT_DONE, dpu->base + REG_DPU_INT_CLR);
 	writel(DPU_CTRL_STOP, dpu->base + REG_DPU_CTRL);
-	ret = readl_poll_timeout(dpu->base + REG_DPU_INT_STS, val,
+	ret = readl_poll_timeout(dpu->base + REG_DPU_INT_RAW, val,
 				 val & INT_DONE, 1000, 100000);
 	if (ret)
 		drm_warn(&dpu->drm, "DPU stop timeout during suspend\n");
