@@ -1213,8 +1213,9 @@
 				reg = <0x1100000 0x1000>;
 				interrupts = <GIC_SPI 19 IRQ_TYPE_LEVEL_HIGH>;
 				clocks = <&ap_clk CLK_SDIO0_2X>,
-					 <&apapb_gate CLK_SDIO0_EB>;
-				clock-names = "sdio", "enable";
+					 <&apapb_gate CLK_SDIO0_EB>,
+					 <&aonapb_gate CLK_SDIO0_2X_EN>;
+				clock-names = "sdio", "enable", "2x_enable";
 				assigned-clocks = <&ap_clk CLK_SDIO0_2X>;
 				assigned-clock-parents = <&pll1 CLK_RPLL>;
 				status = "disabled";
@@ -1225,8 +1226,9 @@
 				reg = <0x1200000 0x1000>;
 				interrupts = <GIC_SPI 20 IRQ_TYPE_LEVEL_HIGH>;
 				clocks = <&ap_clk CLK_SDIO1_2X>,
-					 <&apapb_gate CLK_SDIO1_EB>;
-				clock-names = "sdio", "enable";
+					 <&apapb_gate CLK_SDIO1_EB>,
+					 <&aonapb_gate CLK_SDIO1_2X_EN>;
+				clock-names = "sdio", "enable", "2x_enable";
 				assigned-clocks = <&ap_clk CLK_SDIO1_2X>;
 				assigned-clock-parents = <&pll2 CLK_LPLL_409M6>;
 				status = "disabled";
@@ -1237,8 +1239,9 @@
 				reg = <0x1400000 0x1000>;
 				interrupts = <GIC_SPI 10 IRQ_TYPE_LEVEL_HIGH>;
 				clocks = <&ap_clk CLK_EMMC_2X>,
-					 <&apapb_gate CLK_EMMC_EB>;
-				clock-names = "sdio", "enable";
+					 <&apapb_gate CLK_EMMC_EB>,
+					 <&aonapb_gate CLK_EMMC_2X_EN>;
+				clock-names = "sdio", "enable", "2x_enable";
 				assigned-clocks = <&ap_clk CLK_EMMC_2X>;
 				assigned-clock-parents = <&pll1 CLK_RPLL>;
 				status = "disabled";
