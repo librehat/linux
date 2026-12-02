@@ -155,6 +155,11 @@ static int __maybe_unused sprd_clk_suspend(struct device *dev)
 {
 	struct sprd_clk_drvdata *data = dev_get_drvdata(dev);
 
+	if (data->saved_vals) {
+		sprd_clk_save_regs(data);
+		data->regs_saved = true;
+	}
+
 	clk_disable_unprepare(data->gate_clk);
 
 	return 0;
@@ -171,30 +176,6 @@ static int __maybe_unused sprd_clk_resume(struct device *dev)
 		return ret;
 	}
 
-	return 0;
-}
-
-static int __maybe_unused sprd_clk_suspend_noirq(struct device *dev)
-{
-	struct sprd_clk_drvdata *data = dev_get_drvdata(dev);
-
-	if (data->saved_vals && !pm_runtime_status_suspended(dev)) {
-		sprd_clk_save_regs(data);
-		data->regs_saved = true;
-	}
-
-	return pm_runtime_force_suspend(dev);
-}
-
-static int __maybe_unused sprd_clk_resume_noirq(struct device *dev)
-{
-	struct sprd_clk_drvdata *data = dev_get_drvdata(dev);
-	int ret;
-
-	ret = pm_runtime_force_resume(dev);
-	if (ret)
-		return ret;
-
 	if (data->regs_saved) {
 		sprd_clk_restore_regs(data);
 		data->regs_saved = false;
@@ -205,7 +186,7 @@ static int __maybe_unused sprd_clk_resume_noirq(struct device *dev)
 
 EXPORT_GPL_DEV_PM_OPS(sprd_clk_pm_ops) = {
 	RUNTIME_PM_OPS(sprd_clk_suspend, sprd_clk_resume, NULL)
-	NOIRQ_SYSTEM_SLEEP_PM_OPS(sprd_clk_suspend_noirq, sprd_clk_resume_noirq)
+	NOIRQ_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
 };
 
 MODULE_DESCRIPTION("Spreadtrum clock infrastructure");
