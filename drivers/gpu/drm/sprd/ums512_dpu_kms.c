@@ -109,6 +109,9 @@ MODULE_PARM_DESC(full_poweroff, "Power off DPU, DSI, D-PHY, clocks, and panel du
 #define DPU_CTRL_STOP		BIT(1)
 #define DPU_CTRL_REG_UPDATE	BIT(2)
 #define DPU_CFG0_IF_EDPI	BIT(0)
+#define DPU_CFG1_QOS		((0xa << 12) | (0xa << 8) | (0xd << 4) | 0xc | \
+				 BIT(18) | BIT(22))
+#define DPU_CFG2_INIT		0x14002
 
 #define INT_DONE		BIT(0)
 #define INT_TE			BIT(1)
@@ -278,6 +281,7 @@ struct ums512_dpu {
 	struct mutex dsi_lock;		/* serializes DSI TX & panel state */
 	enum dpu_panel_type panel_type;
 	bool crtc_enabled;
+	bool dpu_running;
 	bool panel_asleep;
 	bool hw_powered_off;
 	struct dpu_hw_snapshot saved;
@@ -374,7 +378,9 @@ static int dpu_dsi_write_locked(struct ums512_dpu *dpu, u8 type,
 	writel(hdr, dpu->dsi + DSI_REG_GEN_HDR);
 
 	ret = readl_poll_timeout(dpu->dsi + DSI_REG_CMD_MODE_STATUS, val,
-				 val & DSI_GEN_CMD_FIFO_EMPTY, 10, 50000);
+				 (val & DSI_GEN_CMD_FIFO_EMPTY) &&
+				 (val & DSI_GEN_WDATA_FIFO_EMPTY),
+				 10, 50000);
 	if (ret)
 		drm_err_ratelimited(&dpu->drm, "DSI TX drain timeout\n");
 
@@ -450,8 +456,9 @@ static void dpu_dphy_tst_write(struct ums512_dpu *dpu, u8 reg, u8 data)
 	writel(val & ~DSI_PHY_TESTCLK, dpu->dsi + DSI_REG_PHY_TST_CTRL0);
 
 	val = readl(dpu->dsi + DSI_REG_PHY_TST_CTRL1);
-	writel((val & ~(DSI_PHY_TESTEN | 0xffU)) | data,
-	       dpu->dsi + DSI_REG_PHY_TST_CTRL1);
+	writel(val & ~DSI_PHY_TESTEN, dpu->dsi + DSI_REG_PHY_TST_CTRL1);
+	val = readl(dpu->dsi + DSI_REG_PHY_TST_CTRL1);
+	writel((val & ~0xffU) | data, dpu->dsi + DSI_REG_PHY_TST_CTRL1);
 
 	val = readl(dpu->dsi + DSI_REG_PHY_TST_CTRL0);
 	writel(val | DSI_PHY_TESTCLK, dpu->dsi + DSI_REG_PHY_TST_CTRL0);
@@ -1104,8 +1111,10 @@ static void dpu_crtc_atomic_enable(struct drm_crtc *crtc,
 {
 	struct ums512_dpu *dpu = to_dpu(crtc->dev);
 
-	writel(readl(dpu->base + REG_DPU_CTRL) | DPU_CTRL_RUN,
-	       dpu->base + REG_DPU_CTRL);
+	if (!dpu->dpu_running) {
+		writel(DPU_CTRL_RUN, dpu->base + REG_DPU_CTRL);
+		dpu->dpu_running = true;
+	}
 	dpu_int_update(dpu, INT_UPDATE_DONE | INT_ERR, 0);
 	drm_crtc_vblank_on(crtc);
 
@@ -1354,6 +1363,8 @@ static void dpu_snapshot_hw(struct ums512_dpu *dpu)
 	s->cfg0 = readl(dpu->base + REG_DPU_CFG0);
 	s->cfg1 = readl(dpu->base + REG_DPU_CFG1);
 	s->cfg2 = readl(dpu->base + REG_DPU_CFG2);
+	if (!s->cfg2)
+		s->cfg2 = DPU_CFG2_INIT;
 	s->panel_size = readl(dpu->base + REG_PANEL_SIZE);
 	s->blend_size = readl(dpu->base + REG_BLEND_SIZE);
 	s->dpi_ctrl = readl(dpu->base + REG_DPI_CTRL);
@@ -1428,12 +1439,15 @@ static void dpu_hw_power_off_locked(struct ums512_dpu *dpu)
 	u32 val;
 	int ret;
 
-	writel(INT_DONE, dpu->base + REG_DPU_INT_CLR);
-	writel(DPU_CTRL_STOP, dpu->base + REG_DPU_CTRL);
-	ret = readl_poll_timeout(dpu->base + REG_DPU_INT_RAW, val,
-				 val & INT_DONE, 1000, 100000);
-	if (ret)
-		drm_warn(&dpu->drm, "DPU stop timeout during suspend\n");
+	if (dpu->dpu_running) {
+		writel(INT_DONE, dpu->base + REG_DPU_INT_CLR);
+		writel(DPU_CTRL_STOP, dpu->base + REG_DPU_CTRL);
+		ret = readl_poll_timeout(dpu->base + REG_DPU_INT_RAW, val,
+					 val & INT_DONE, 1000, 100000);
+		if (ret)
+			drm_warn(&dpu->drm, "DPU stop timeout during suspend\n");
+		dpu->dpu_running = false;
+	}
 
 	writel(0, dpu->base + REG_DPU_INT_EN);
 	writel(0xffffffff, dpu->base + REG_DPU_INT_CLR);
@@ -1560,11 +1574,22 @@ static int dpu_hw_power_on_locked(struct ums512_dpu *dpu)
 		drm_warn(&dpu->drm, "D-PHY PLL lock timeout after reset (%08x)\n",
 			 readl(dpu->dsi + DSI_REG_PHY_STATUS));
 
+	{
+		u8 pll_rb[ARRAY_SIZE(dphy_pll_addrs)];
+
+		for (i = 0; i < ARRAY_SIZE(dphy_pll_addrs); i++)
+			pll_rb[i] = dpu_dphy_tst_read(dpu, dphy_pll_addrs[i]);
+		if (memcmp(pll_rb, s->dphy_pll, sizeof(pll_rb)))
+			drm_warn(&dpu->drm,
+				 "D-PHY PLL readback mismatch: got %9ph expected %9ph\n",
+				 pll_rb, s->dphy_pll);
+	}
+
 	/* Power on panel rails & pulse RESX */
 	gpiod_direction_output(dpu->avdd_gpio, 1);
 	msleep(5);
 	gpiod_direction_output(dpu->avee_gpio, 1);
-	msleep(10);
+	msleep(15);
 
 	gpiod_direction_output(dpu->reset_gpio, 1);
 	msleep(10);
@@ -1575,29 +1600,15 @@ static int dpu_hw_power_on_locked(struct ums512_dpu *dpu)
 	gpiod_set_value_cansleep(dpu->reset_gpio, 0);
 	msleep(5);
 	gpiod_set_value_cansleep(dpu->reset_gpio, 1);
-	msleep(10);
+	msleep(15);
 
 	ret = dpu_dsi_send_packed_cmds_locked(dpu, nt36523b_init_blob,
 					      ARRAY_SIZE(nt36523b_init_blob));
 	if (ret)
 		drm_warn(&dpu->drm, "panel init sequence failed (%d)\n", ret);
+	usleep_range(500, 1000);
 
-	/* Switch to video burst mode */
-	writel(0, dpu->dsi + DSI_REG_MODE_CFG);
-	writel(0, dpu->dsi + DSI_REG_SOFT_RESET);
-	udelay(100);
-	writel(1, dpu->dsi + DSI_REG_SOFT_RESET);
-	writel(s->phy_clk_lane_lp ? s->phy_clk_lane_lp :
-				    DSI_PHY_CLKLANE_TX_REQ_HS,
-	       dpu->dsi + DSI_REG_PHY_CLK_LANE_LP_CTRL);
-
-	ret = readl_poll_timeout(dpu->dsi + DSI_REG_PHY_STATUS, val,
-				 val & DSI_PHY_LOCK, 10, 50000);
-	if (ret)
-		drm_warn(&dpu->drm, "D-PHY PLL lock timeout in video mode (%08x)\n",
-			 readl(dpu->dsi + DSI_REG_PHY_STATUS));
-
-	/* Restore DPU r4p0 registers and IOMMU bypass */
+	/* Restore DPU r4p0 registers and IOMMU bypass before starting video */
 	for (i = 0; i < LAY_HW_MAX; i++)
 		lay_wr(dpu, i, REG_LAY_CTRL, 0);
 	writel(0, dpu->base + REG_DPU_INT_EN);
@@ -1615,6 +1626,28 @@ static int dpu_hw_power_on_locked(struct ums512_dpu *dpu)
 		writel(s->vau_cfg & ~(VAU_EN | VAU_GATE_EN),
 		       dpu->mmu + VAU_CFG);
 
+	/* Switch to video burst mode */
+	writel(0, dpu->dsi + DSI_REG_MODE_CFG);
+	writel(0, dpu->dsi + DSI_REG_SOFT_RESET);
+	udelay(100);
+	writel(1, dpu->dsi + DSI_REG_SOFT_RESET);
+	writel(s->phy_clk_lane_lp ? s->phy_clk_lane_lp :
+				    DSI_PHY_CLKLANE_TX_REQ_HS,
+	       dpu->dsi + DSI_REG_PHY_CLK_LANE_LP_CTRL);
+
+	ret = readl_poll_timeout(dpu->dsi + DSI_REG_PHY_STATUS, val,
+				 val & DSI_PHY_LOCK, 10, 50000);
+	if (ret)
+		drm_warn(&dpu->drm, "D-PHY PLL lock timeout in video mode (%08x)\n",
+			 readl(dpu->dsi + DSI_REG_PHY_STATUS));
+
+	/*
+	 * Start DPU immediately with all layers blanked (black background)
+	 * so the MIPI-DSI video stream and NT36523B stay synchronized even
+	 * when resuming from a DPMS-off suspend before userspace enables CRTC.
+	 */
+	writel(DPU_CTRL_RUN, dpu->base + REG_DPU_CTRL);
+	dpu->dpu_running = true;
 	dpu->panel_asleep = false;
 	dpu->hw_powered_off = false;
 
@@ -1651,6 +1684,7 @@ static int dpu_probe(struct platform_device *pdev)
 	spin_lock_init(&dpu->lock);
 	mutex_init(&dpu->dsi_lock);
 	dpu->crtc_enabled = true;
+	dpu->dpu_running = true;
 	dpu->panel_type = dpu_detect_panel_type();
 	platform_set_drvdata(pdev, drm);
 
@@ -1818,9 +1852,8 @@ static int dpu_probe(struct platform_device *pdev)
 		lay_wr(dpu, i, REG_LAY_CTRL, 0);
 	writel(0, dpu->base + REG_BG_COLOR);
 	/* AXI QoS from the vendor r4p0 driver; avoids layer FIFO underflow. */
-	writel((0xa << 12) | (0xa << 8) | (0xd << 4) | 0xc | BIT(18) | BIT(22),
-	       dpu->base + REG_DPU_CFG1);
-	writel(0x14002, dpu->base + REG_DPU_CFG2);
+	writel(DPU_CFG1_QOS, dpu->base + REG_DPU_CFG1);
+	writel(DPU_CFG2_INIT, dpu->base + REG_DPU_CFG2);
 	if (dpu->mmu) {
 		u32 cfg = readl(dpu->mmu + VAU_CFG);
 
