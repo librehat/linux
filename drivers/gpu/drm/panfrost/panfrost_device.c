@@ -552,6 +552,24 @@ static int panfrost_device_resume(struct device *dev)
 			goto err_mem_clk;
 	}
 
+	if (pfdev->comp->pm_features & BIT(GPU_PM_RT)) {
+		ret = clk_prepare(pfdev->clock);
+		if (ret)
+			goto err_rt_clk;
+
+		ret = clk_prepare(pfdev->bus_clock);
+		if (ret)
+			goto err_rt_bus_clk;
+
+		ret = clk_prepare(pfdev->bus_ace_clock);
+		if (ret)
+			goto err_rt_bus_ace_clk;
+
+		ret = clk_prepare(pfdev->mem_clock);
+		if (ret)
+			goto err_rt_mem_clk;
+	}
+
 	ret = pm_runtime_force_resume(dev);
 	if (ret)
 		goto err_resume;
@@ -559,6 +577,18 @@ static int panfrost_device_resume(struct device *dev)
 	return 0;
 
 err_resume:
+	if (pfdev->comp->pm_features & BIT(GPU_PM_RT))
+		clk_unprepare(pfdev->mem_clock);
+err_rt_mem_clk:
+	if (pfdev->comp->pm_features & BIT(GPU_PM_RT))
+		clk_unprepare(pfdev->bus_ace_clock);
+err_rt_bus_ace_clk:
+	if (pfdev->comp->pm_features & BIT(GPU_PM_RT))
+		clk_unprepare(pfdev->bus_clock);
+err_rt_bus_clk:
+	if (pfdev->comp->pm_features & BIT(GPU_PM_RT))
+		clk_unprepare(pfdev->clock);
+err_rt_clk:
 	if (pfdev->comp->pm_features & BIT(GPU_PM_CLK_DIS))
 		clk_disable(pfdev->mem_clock);
 err_mem_clk:
@@ -581,6 +611,13 @@ static int panfrost_device_suspend(struct device *dev)
 	ret = pm_runtime_force_suspend(dev);
 	if (ret)
 		return ret;
+
+	if (pfdev->comp->pm_features & BIT(GPU_PM_RT)) {
+		clk_unprepare(pfdev->mem_clock);
+		clk_unprepare(pfdev->bus_ace_clock);
+		clk_unprepare(pfdev->bus_clock);
+		clk_unprepare(pfdev->clock);
+	}
 
 	if (pfdev->comp->pm_features & BIT(GPU_PM_CLK_DIS)) {
 		clk_disable(pfdev->mem_clock);
