@@ -1093,13 +1093,6 @@ static const struct panfrost_compatible default_pm_rt_data = {
 	.pm_features = BIT(GPU_PM_RT),
 };
 
-static const struct panfrost_compatible sprd_ums512_data = {
-	.num_supplies = ARRAY_SIZE(default_supplies) - 1,
-	.supply_names = default_supplies,
-	.num_pm_domains = 1,
-	.pm_features = BIT(GPU_PM_RT) | BIT(GPU_PM_VREG_OFF),
-};
-
 static const struct panfrost_compatible amlogic_data = {
 	.num_supplies = ARRAY_SIZE(default_supplies) - 1,
 	.supply_names = default_supplies,
@@ -1193,7 +1186,7 @@ static const struct of_device_id dt_match[] = {
 	{ .compatible = "mediatek,mt8192-mali", .data = &mediatek_mt8192_data },
 	{ .compatible = "mediatek,mt8370-mali", .data = &mediatek_mt8370_data },
 	{ .compatible = "allwinner,sun50i-h616-mali", .data = &default_pm_rt_data },
-	{ .compatible = "sprd,ums512-mali", .data = &sprd_ums512_data },
+	{ .compatible = "sprd,ums512-mali", .data = &default_pm_rt_data },
 	{ .compatible = "sprd,ums9230-mali", .data = &default_pm_rt_data },
 	{}
 };
