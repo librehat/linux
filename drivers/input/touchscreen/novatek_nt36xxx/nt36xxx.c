@@ -18,6 +18,7 @@
  */
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/init.h>
 #include <linux/interrupt.h>
 #include <linux/irq.h>
 #include <linux/gpio.h>
@@ -2722,6 +2723,13 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 	int32_t ret = 0;
 	int32_t index = 0;
 	struct nvt_ts_platdata *platdata;
+
+	if (saved_command_line && strstr(saved_command_line, "lcd_name=") &&
+	    !strstr(saved_command_line, "nt36523")) {
+		input_info(true, &client->dev,
+			   "non-Novatek panel in cmdline, skipping probe\n");
+		return -ENODEV;
+	}
 
 	input_info(true, &client->dev, "%s : start\n", __func__);
 
