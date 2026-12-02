@@ -420,10 +420,6 @@
 };
 
 /* Mali-G52 MP2 Bifrost GPU (Panfrost) */
-&vddgpu {
-	/delete-property/ regulator-always-on;
-};
-
 &gpu {
 	status = "okay";
 	mali-supply = <&vddgpu>;
