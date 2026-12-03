@@ -208,6 +208,8 @@ static int sprd_i2c_hw_write(struct sprd_i2c_hw *i2c_dev, struct i2c_msg *msg)
 
 	if (msg->len == 1) {
 		writel(cmd, i2c_dev->base + ARM_RD_CMD);
+		/* Let the command sync into the 26 MHz domain before polling */
+		udelay(2);
 		return 0;
 	}
 
