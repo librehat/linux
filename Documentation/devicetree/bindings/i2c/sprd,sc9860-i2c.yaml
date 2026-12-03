@@ -16,7 +16,9 @@ allOf:
 
 properties:
   compatible:
-    const: sprd,sc9860-i2c
+    enum:
+      - sprd,sc9860-i2c
+      - sprd,ums512-hw-i2c
 
   reg:
     maxItems: 1
