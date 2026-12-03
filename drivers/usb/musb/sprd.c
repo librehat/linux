@@ -13,7 +13,9 @@
 #include <linux/platform_device.h>
 #include <linux/processor.h>
 #include <linux/regulator/consumer.h>
+#include <linux/timer.h>
 #include <linux/usb/role.h>
+#include <linux/workqueue.h>
 #include "musb_core.h"
 #include "sprd_dma.h"
 
@@ -43,14 +45,23 @@ static int sprd_otg_switch_set(struct sprd_glue *glue, enum usb_role role)
 
 	if (glue->role != USB_ROLE_NONE) {
 		/*
-		 * Leaving host role: tell the root hub the port lost its
-		 * connection. Detach may be signalled out of band by a TCPM,
-		 * so the controller may not raise a disconnect IRQ on its own.
+		 * Detach before dropping session / PHY power: an out-of-band
+		 * TCPM switch or system suspend (after MUSB IRQs are masked)
+		 * will not deliver a hardware disconnect IRQ to the gadget or
+		 * host stack, leaving USB network TX timers active after clocks
+		 * are gated.
 		 */
 		if (glue->role == USB_ROLE_HOST) {
 			spin_lock_irqsave(&musb->lock, flags);
 			if (musb->port1_status & USB_PORT_STAT_ENABLE)
 				musb_root_disconnect(musb);
+			spin_unlock_irqrestore(&musb->lock, flags);
+		} else if (glue->role == USB_ROLE_DEVICE) {
+			power = musb_readb(musb->mregs, MUSB_POWER);
+			power &= ~MUSB_POWER_SOFTCONN;
+			musb_writeb(musb->mregs, MUSB_POWER, power);
+			spin_lock_irqsave(&musb->lock, flags);
+			musb_g_disconnect(musb);
 			spin_unlock_irqrestore(&musb->lock, flags);
 		}
 
@@ -518,6 +529,18 @@ static int sprd_musb_suspend(struct device *dev)
 		ret = sprd_otg_switch_set(glue, USB_ROLE_NONE);
 		if (ret)
 			return ret;
+	}
+
+	if (glue->musb) {
+		struct musb *musb = glue->musb;
+
+		musb->flush_irq_work = true;
+		while (flush_delayed_work(&musb->irq_work))
+			;
+		musb->flush_irq_work = false;
+		cancel_delayed_work_sync(&musb->finish_resume_work);
+		cancel_delayed_work_sync(&musb->deassert_reset_work);
+		timer_delete_sync(&musb->otg_timer);
 	}
 
 	clk_disable_unprepare(glue->clk);
