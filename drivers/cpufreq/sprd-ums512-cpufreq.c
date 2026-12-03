@@ -197,6 +197,7 @@ struct ums512_cpudvfs {
 
 	const struct ums512_opp *opps[2];
 	size_t n_opps[2];
+	cpumask_t cluster_cpus[2];
 	u8 lit_bin;
 	u8 big_bin;
 
@@ -868,7 +869,10 @@ static int ums512_cpufreq_init(struct cpufreq_policy *policy)
 	if (!cpu_dev)
 		return -ENODEV;
 
-	cpumask_copy(policy->cpus, topology_cluster_cpumask(policy->cpu));
+	if (!cpumask_empty(&dvfs->cluster_cpus[cluster]))
+		cpumask_copy(policy->cpus, &dvfs->cluster_cpus[cluster]);
+	else
+		cpumask_copy(policy->cpus, topology_cluster_cpumask(policy->cpu));
 
 	for (i = 0; i < dvfs->n_opps[cluster]; i++) {
 		ret = dev_pm_opp_add(cpu_dev,
@@ -919,6 +923,16 @@ static void ums512_cpufreq_exit(struct cpufreq_policy *policy)
 	dev_pm_opp_remove_all_dynamic(cpu_dev);
 }
 
+static int ums512_cpufreq_online(struct cpufreq_policy *policy)
+{
+	return 0;
+}
+
+static int ums512_cpufreq_offline(struct cpufreq_policy *policy)
+{
+	return 0;
+}
+
 static struct cpufreq_driver ums512_cpufreq_driver = {
 	.name		= "sprd-ums512",
 	.flags		= CPUFREQ_HAVE_GOVERNOR_PER_POLICY |
@@ -926,6 +940,8 @@ static struct cpufreq_driver ums512_cpufreq_driver = {
 			  CPUFREQ_IS_COOLING_DEV,
 	.init		= ums512_cpufreq_init,
 	.exit		= ums512_cpufreq_exit,
+	.online		= ums512_cpufreq_online,
+	.offline	= ums512_cpufreq_offline,
 	.verify		= cpufreq_generic_frequency_table_verify,
 	.target_index	= ums512_cpufreq_target_index,
 	.get		= ums512_cpufreq_get,
@@ -1033,6 +1049,7 @@ static int ums512_cpudvfs_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct ums512_cpudvfs *dvfs;
 	struct clk *clk;
+	unsigned int cpu;
 	int ret;
 
 	dvfs = devm_kzalloc(dev, sizeof(*dvfs), GFP_KERNEL);
@@ -1109,6 +1126,13 @@ static int ums512_cpudvfs_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret,
 				     "failed to initialize HW DVFS registers\n");
+
+	for_each_possible_cpu(cpu) {
+		int cluster = topology_cluster_id(cpu);
+
+		if (cluster >= 0 && cluster <= 1)
+			cpumask_set_cpu(cpu, &dvfs->cluster_cpus[cluster]);
+	}
 
 	ums512_dvfs_dev = dvfs;
 	platform_set_drvdata(pdev, dvfs);
