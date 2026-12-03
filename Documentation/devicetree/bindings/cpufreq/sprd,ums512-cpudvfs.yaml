@@ -1,0 +1,102 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/cpufreq/sprd,ums512-cpudvfs.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Unisoc UMS512 Hardware DVFS CPUFreq controller
+
+maintainers:
+  - Simeon Huang <hzwhuang@gmail.com>
+
+description:
+  Hardware DVFS controller for Unisoc UMS512 (Tiger T618) managing per-cluster
+  CPU frequencies, MPLL index tables, and autonomous PMIC voltage scaling via
+  TOP DVFS.
+
+properties:
+  compatible:
+    const: sprd,ums512-cpudvfs
+
+  reg:
+    maxItems: 1
+
+  clocks:
+    maxItems: 1
+
+  clock-names:
+    const: top-dvfs
+
+  sprd,syscon-aon-apb:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Phandle to the AON APB global syscon registers.
+
+  sprd,syscon-pmu-apb:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Phandle to the PMU APB global syscon registers.
+
+  sprd,syscon-top-dvfs:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Phandle to the TOP DVFS APB syscon registers.
+
+  sprd,syscon-anlg-g2:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Phandle to the ANLG PHY G2 syscon registers (MPLL1).
+
+  sprd,syscon-anlg-g3:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Phandle to the ANLG PHY G3 syscon registers (MPLL0/MPLL2).
+
+  nvmem-cells:
+    minItems: 2
+    maxItems: 3
+    description: Silicon speed bin cells for LITTLE, big, and SCU domains.
+
+  nvmem-cell-names:
+    minItems: 2
+    maxItems: 3
+    items:
+      enum:
+        - cluster0
+        - cluster1
+        - scu
+
+  cpu1-supply:
+    description:
+      Phandle to the external buck regulator supplying DCDC_CPU1 (big cluster)
+      so SW I2C transfers can be serialized with HW DVFS transitions.
+
+required:
+  - compatible
+  - reg
+  - clocks
+  - clock-names
+  - sprd,syscon-aon-apb
+  - sprd,syscon-pmu-apb
+  - sprd,syscon-top-dvfs
+  - sprd,syscon-anlg-g2
+  - sprd,syscon-anlg-g3
+  - nvmem-cells
+  - nvmem-cell-names
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/clock/sprd,ums512-clk.h>
+
+    cpufreq@2a8000 {
+        compatible = "sprd,ums512-cpudvfs";
+        reg = <0x2a8000 0x1000>;
+        clocks = <&aon_clk CLK_TOP_DVFS>;
+        clock-names = "top-dvfs";
+        assigned-clocks = <&aon_clk CLK_TOP_DVFS>;
+        assigned-clock-parents = <&pll2 CLK_TWPLL_128M>;
+        sprd,syscon-aon-apb = <&aon_apb_regs>;
+        sprd,syscon-pmu-apb = <&pmu_apb_regs>;
+        sprd,syscon-top-dvfs = <&top_dvfs_apb_regs>;
+        sprd,syscon-anlg-g2 = <&anlg_phy_g2_regs>;
+        sprd,syscon-anlg-g3 = <&anlg_phy_g3_regs>;
+        nvmem-cells = <&cluster0_dvfs_bin>, <&cluster1_dvfs_bin>, <&scu_dvfs_bin>;
+        nvmem-cell-names = "cluster0", "cluster1", "scu";
+    };
