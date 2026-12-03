@@ -97,6 +97,9 @@ MODULE_PARM_DESC(full_poweroff, "Power off DPU, DSI, D-PHY, clocks, and panel du
 #define LAY_STRIDE		0x030
 #define LAY_HW_MAX		8
 
+#define REG_WB_CTRL		0x1b4
+#define REG_WB_CFG		0x1b8
+
 #define REG_DPU_INT_EN		0x1e0
 #define REG_DPU_INT_CLR		0x1e4
 #define REG_DPU_INT_STS		0x1e8
@@ -104,6 +107,7 @@ MODULE_PARM_DESC(full_poweroff, "Power off DPU, DSI, D-PHY, clocks, and panel du
 #define REG_DPI_CTRL		0x1f0
 #define REG_DPI_H_TIMING	0x1f4
 #define REG_DPI_V_TIMING	0x1f8
+#define REG_DPU_ENHANCE_CFG	0x200
 
 #define DPU_CTRL_RUN		BIT(0)
 #define DPU_CTRL_STOP		BIT(1)
@@ -1622,6 +1626,16 @@ static int dpu_hw_power_on_locked(struct ums512_dpu *dpu)
 	writel(s->dpi_ctrl, dpu->base + REG_DPI_CTRL);
 	writel(s->dpi_h_timing, dpu->base + REG_DPI_H_TIMING);
 	writel(s->dpi_v_timing, dpu->base + REG_DPI_V_TIMING);
+	/*
+	 * Non-reset DPU r4p0 registers wake up with random power-on state
+	 * after PD_AP_SYS powers off during deep sleep (notably
+	 * REG_DPU_ENHANCE_CFG enabling CM/HSV/SLP with garbage coefficients).
+	 * Explicitly disable writeback and enhancement before DPU_CTRL_RUN
+	 * latches the shadow registers on the first resumed frame.
+	 */
+	writel(0, dpu->base + REG_WB_CTRL);
+	writel(0, dpu->base + REG_WB_CFG);
+	writel(0, dpu->base + REG_DPU_ENHANCE_CFG);
 	if (dpu->mmu)
 		writel(s->vau_cfg & ~(VAU_EN | VAU_GATE_EN),
 		       dpu->mmu + VAU_CFG);
@@ -1854,6 +1868,9 @@ static int dpu_probe(struct platform_device *pdev)
 	/* AXI QoS from the vendor r4p0 driver; avoids layer FIFO underflow. */
 	writel(DPU_CFG1_QOS, dpu->base + REG_DPU_CFG1);
 	writel(DPU_CFG2_INIT, dpu->base + REG_DPU_CFG2);
+	writel(0, dpu->base + REG_WB_CTRL);
+	writel(0, dpu->base + REG_WB_CFG);
+	writel(0, dpu->base + REG_DPU_ENHANCE_CFG);
 	if (dpu->mmu) {
 		u32 cfg = readl(dpu->mmu + VAU_CFG);
 
