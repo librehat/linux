@@ -20,10 +20,44 @@
 		i2c2 = &i2c2;
 		i2c3 = &i2c3;
 		i2c4 = &i2c4;
+		i2c5 = &aon_i2c0;
 		spi0 = &spi0;
 		spi1 = &spi1;
 		spi2 = &spi2;
 		spi3 = &spi3;
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		cache_efuse: nvmem@804 {
+			compatible = "sprd,ums512-cache-efuse", "nvmem-rmem";
+			reg = <0x0 0x804 0x0 0x60>;
+			no-map;
+
+			nvmem-layout {
+				compatible = "fixed-layout";
+				#address-cells = <1>;
+				#size-cells = <1>;
+
+				scu_dvfs_bin: dvfs-bin@13 {
+					reg = <0x13 0x1>;
+					bits = <0 3>;
+				};
+
+				cluster0_dvfs_bin: dvfs-bin@17 {
+					reg = <0x17 0x1>;
+					bits = <0 3>;
+				};
+
+				cluster1_dvfs_bin: dvfs-bin@1b {
+					reg = <0x1b 0x1>;
+					bits = <0 3>;
+				};
+			};
+		};
 	};
 
 	cpus {
@@ -68,6 +102,8 @@
 			enable-method = "psci";
 			cpu-idle-states = <&LIT_CORE_PD>;
 			capacity-dmips-mhz = <544>;
+			dynamic-power-coefficient = <110>;
+			#cooling-cells = <2>;
 		};
 
 		CPU1: cpu@100 {
@@ -77,6 +113,8 @@
 			enable-method = "psci";
 			cpu-idle-states = <&LIT_CORE_PD>;
 			capacity-dmips-mhz = <544>;
+			dynamic-power-coefficient = <110>;
+			#cooling-cells = <2>;
 		};
 
 		CPU2: cpu@200 {
@@ -86,6 +124,8 @@
 			enable-method = "psci";
 			cpu-idle-states = <&LIT_CORE_PD>;
 			capacity-dmips-mhz = <544>;
+			dynamic-power-coefficient = <110>;
+			#cooling-cells = <2>;
 		};
 
 		CPU3: cpu@300 {
@@ -95,6 +135,8 @@
 			enable-method = "psci";
 			cpu-idle-states = <&LIT_CORE_PD>;
 			capacity-dmips-mhz = <544>;
+			dynamic-power-coefficient = <110>;
+			#cooling-cells = <2>;
 		};
 
 		CPU4: cpu@400 {
@@ -104,6 +146,8 @@
 			enable-method = "psci";
 			cpu-idle-states = <&LIT_CORE_PD>;
 			capacity-dmips-mhz = <544>;
+			dynamic-power-coefficient = <110>;
+			#cooling-cells = <2>;
 		};
 
 		CPU5: cpu@500 {
@@ -113,6 +157,8 @@
 			enable-method = "psci";
 			cpu-idle-states = <&LIT_CORE_PD>;
 			capacity-dmips-mhz = <544>;
+			dynamic-power-coefficient = <110>;
+			#cooling-cells = <2>;
 		};
 
 		CPU6: cpu@600 {
@@ -122,6 +168,8 @@
 			enable-method = "psci";
 			cpu-idle-states = <&BIG_CORE_PD>;
 			capacity-dmips-mhz = <1024>;
+			dynamic-power-coefficient = <520>;
+			#cooling-cells = <2>;
 		};
 
 		CPU7: cpu@700 {
@@ -131,6 +179,8 @@
 			enable-method = "psci";
 			cpu-idle-states = <&BIG_CORE_PD>;
 			capacity-dmips-mhz = <1024>;
+			dynamic-power-coefficient = <520>;
+			#cooling-cells = <2>;
 		};
 	};
 
@@ -1254,6 +1304,20 @@
 			#size-cells = <1>;
 			ranges = <0 0x0 0x32000000 0x1000000>;
 
+			aon_i2c0: i2c@60000 {
+				compatible = "sprd,ums512-hw-i2c";
+				reg = <0x60000 0x1000>;
+				interrupts = <GIC_SPI 68 IRQ_TYPE_LEVEL_HIGH>;
+				clocks = <&aon_clk CLK_AON_I2C>,
+					 <&ext_26m>,
+					 <&aonapb_gate CLK_I2C_EB>;
+				clock-names = "i2c", "source", "enable";
+				clock-frequency = <1000000>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+				status = "disabled";
+			};
+
 			ap_gpio: gpio@70000 {
 				compatible = "sprd,ums512-gpio", "sprd,sc9860-gpio";
 				reg = <0x70000 0x10000>;
@@ -1274,6 +1338,25 @@
 				sprd,hw-channels = <2 0x18cc>, <3 0x18cc>, <13 0x1854>, <15 0x1874>,
 					<17 0x1844>,<19 0x1844>, <21 0x1864>, <30 0x1820>,
 					<35 0x19b8>, <39 0x19ac>;
+			};
+
+			cpudvfs: cpufreq@2a8000 {
+				compatible = "sprd,ums512-cpudvfs";
+				reg = <0x2a8000 0x1000>;
+				clocks = <&aon_clk CLK_TOP_DVFS>;
+				clock-names = "top-dvfs";
+				assigned-clocks = <&aon_clk CLK_TOP_DVFS>;
+				assigned-clock-parents = <&pll2 CLK_TWPLL_128M>;
+				sprd,syscon-aon-apb = <&aon_apb_regs>;
+				sprd,syscon-pmu-apb = <&pmu_apb_regs>;
+				sprd,syscon-top-dvfs = <&top_dvfs_apb_regs>;
+				sprd,syscon-anlg-g2 = <&anlg_phy_g2_regs>;
+				sprd,syscon-anlg-g3 = <&anlg_phy_g3_regs>;
+				nvmem-cells = <&cluster0_dvfs_bin>,
+					      <&cluster1_dvfs_bin>,
+					      <&scu_dvfs_bin>;
+				nvmem-cell-names = "cluster0", "cluster1", "scu";
+				status = "disabled";
 			};
 
 			ap_wdt: watchdog@2f0000 {
