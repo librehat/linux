@@ -57,6 +57,7 @@ struct sprd_agdsp_ipc {
 	struct mbox_chan *mbox_chan;
 	phys_addr_t smem_phys;
 	struct agdsp_smem __iomem *smem_virt;
+	u64 tx_mbox_msg[SMSG_BUF_SIZE];
 	spinlock_t msg_lock;
 	struct mutex cmd_lock;
 	u16 last_cmd;
@@ -64,7 +65,11 @@ struct sprd_agdsp_ipc {
 	struct completion cmd_response;
 };
 
-static u64 agdsp_wakeup_msg = 1;
+/*
+ * Downstream agdsp_access sends invalid command 100 as the doorbell payload
+ * to wake up the AGDSP without queuing an SMSG message.
+ */
+static u64 agdsp_wakeup_msg = 100;
 
 static void agdsp_ipc_callback(struct mbox_client *mbox_client, void *msg_data)
 {
@@ -94,7 +99,7 @@ int sprd_agdsp_send_msg(struct sprd_agdsp_ipc *ipc, u16 channel, u16 cmd,
 {
 	struct agdsp_ring_msg msg;
 	unsigned long flags;
-	u32 wrptr;
+	u32 wrptr, idx;
 	int ret;
 
 	msg.channel = channel;
@@ -107,13 +112,14 @@ int sprd_agdsp_send_msg(struct sprd_agdsp_ipc *ipc, u16 channel, u16 cmd,
 	spin_lock_irqsave(&ipc->msg_lock, flags);
 
 	wrptr = readl_relaxed(&ipc->smem_virt->tx_wrptr);
+	idx = wrptr % SMSG_BUF_SIZE;
 
-	memcpy_toio(&ipc->smem_virt->tx_msg[wrptr % SMSG_BUF_SIZE],
-		    &msg, sizeof(msg));
+	memcpy_toio(&ipc->smem_virt->tx_msg[idx], &msg, sizeof(msg));
 
 	writel(wrptr + 1, &ipc->smem_virt->tx_wrptr);
 
-	ret = mbox_send_message(ipc->mbox_chan, &agdsp_wakeup_msg);
+	ipc->tx_mbox_msg[idx] = ((u64)cmd << 48) | ((u64)channel << 32) | param0;
+	ret = mbox_send_message(ipc->mbox_chan, &ipc->tx_mbox_msg[idx]);
 
 	spin_unlock_irqrestore(&ipc->msg_lock, flags);
 
@@ -187,7 +193,7 @@ static int agdsp_power_on(struct generic_pm_domain *genpd)
 
 	ret = mbox_send_message(ipc->mbox_chan, &agdsp_wakeup_msg);
 	if (ret < 0)
-		return ret;
+		goto err_clear_access;
 
 	if (ipc->pmu_apb_regs) {
 		ret = regmap_read_poll_timeout(ipc->pmu_apb_regs,
@@ -199,7 +205,7 @@ static int agdsp_power_on(struct generic_pm_domain *genpd)
 			dev_err(ipc->mbox_client.dev,
 				"timed out waiting for AUDCP power on (0x%08x)\n",
 				val);
-			return ret;
+			goto err_clear_access;
 		}
 	} else {
 		usleep_range(100, 200);
@@ -208,6 +214,11 @@ static int agdsp_power_on(struct generic_pm_domain *genpd)
 	dev_dbg(ipc->mbox_client.dev, "power on complete\n");
 
 	return 0;
+
+err_clear_access:
+	regmap_clear_bits(ipc->aon_apb_regs, UMS9230_AON_AGDSP_ACCESS_REG,
+			  UMS9230_AON_AGDSP_ACCESS_EN);
+	return ret;
 }
 
 static int agdsp_power_off(struct generic_pm_domain *genpd)
