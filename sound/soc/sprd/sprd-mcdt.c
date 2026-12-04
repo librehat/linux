@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 // Copyright (C) 2019 Spreadtrum Communications Inc.
 
+#include <linux/clk.h>
 #include <linux/errno.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
@@ -9,6 +10,7 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/spinlock.h>
 
 #include "sprd-mcdt.h"
@@ -108,6 +110,8 @@ enum sprd_mcdt_fifo_sts {
 struct sprd_mcdt_dev {
 	struct device *dev;
 	void __iomem *base;
+	struct clk *clk;
+	u32 ap_addr_offset;
 	spinlock_t lock;
 	struct sprd_mcdt_chan chan[MCDT_CHANNEL_NUM];
 };
@@ -759,40 +763,53 @@ int sprd_mcdt_chan_dma_enable(struct sprd_mcdt_chan *chan,
 	struct sprd_mcdt_dev *mcdt = chan->mcdt;
 	int ret = 0;
 
-	guard(spinlock_irqsave)(&mcdt->lock);
+	ret = pm_runtime_resume_and_get(mcdt->dev);
+	if (ret < 0)
+		return ret;
 
-	if (chan->dma_enable || chan->int_enable ||
-	    dma_chan > SPRD_MCDT_DMA_CH4) {
-		dev_err(mcdt->dev, "Failed to set DMA mode\n");
-		return -EINVAL;
+	scoped_guard(spinlock_irqsave, &mcdt->lock) {
+		if (chan->dma_enable || chan->int_enable ||
+		    dma_chan > SPRD_MCDT_DMA_CH4) {
+			dev_err(mcdt->dev, "Failed to set DMA mode\n");
+			ret = -EINVAL;
+		} else {
+			switch (chan->type) {
+			case SPRD_MCDT_ADC_CHAN:
+				sprd_mcdt_adc_fifo_clear(mcdt, chan->id);
+				sprd_mcdt_adc_set_watermark(mcdt, chan->id,
+							    water_mark,
+							    MCDT_FIFO_LENGTH - 1);
+				sprd_mcdt_adc_dma_enable(mcdt, chan->id, true);
+				sprd_mcdt_adc_dma_chn_select(mcdt, chan->id,
+							     dma_chan);
+				sprd_mcdt_adc_dma_ack_select(mcdt, chan->id,
+							     dma_chan);
+				break;
+
+			case SPRD_MCDT_DAC_CHAN:
+				sprd_mcdt_dac_fifo_clear(mcdt, chan->id);
+				sprd_mcdt_dac_set_watermark(mcdt, chan->id,
+							    MCDT_FIFO_LENGTH - 1,
+							    water_mark);
+				sprd_mcdt_dac_dma_enable(mcdt, chan->id, true);
+				sprd_mcdt_dac_dma_chn_select(mcdt, chan->id,
+							     dma_chan);
+				sprd_mcdt_dac_dma_ack_select(mcdt, chan->id,
+							     dma_chan);
+				break;
+
+			default:
+				dev_err(mcdt->dev, "Unsupported channel type\n");
+				ret = -EINVAL;
+			}
+
+			if (!ret)
+				chan->dma_enable = true;
+		}
 	}
 
-	switch (chan->type) {
-	case SPRD_MCDT_ADC_CHAN:
-		sprd_mcdt_adc_fifo_clear(mcdt, chan->id);
-		sprd_mcdt_adc_set_watermark(mcdt, chan->id,
-					    water_mark, MCDT_FIFO_LENGTH - 1);
-		sprd_mcdt_adc_dma_enable(mcdt, chan->id, true);
-		sprd_mcdt_adc_dma_chn_select(mcdt, chan->id, dma_chan);
-		sprd_mcdt_adc_dma_ack_select(mcdt, chan->id, dma_chan);
-		break;
-
-	case SPRD_MCDT_DAC_CHAN:
-		sprd_mcdt_dac_fifo_clear(mcdt, chan->id);
-		sprd_mcdt_dac_set_watermark(mcdt, chan->id,
-					    MCDT_FIFO_LENGTH - 1, water_mark);
-		sprd_mcdt_dac_dma_enable(mcdt, chan->id, true);
-		sprd_mcdt_dac_dma_chn_select(mcdt, chan->id, dma_chan);
-		sprd_mcdt_dac_dma_ack_select(mcdt, chan->id, dma_chan);
-		break;
-
-	default:
-		dev_err(mcdt->dev, "Unsupported channel type\n");
-		ret = -EINVAL;
-	}
-
-	if (!ret)
-		chan->dma_enable = true;
+	if (ret)
+		pm_runtime_put(mcdt->dev);
 
 	return ret;
 }
@@ -805,28 +822,32 @@ EXPORT_SYMBOL_GPL(sprd_mcdt_chan_dma_enable);
 void sprd_mcdt_chan_dma_disable(struct sprd_mcdt_chan *chan)
 {
 	struct sprd_mcdt_dev *mcdt = chan->mcdt;
+	bool was_enabled = false;
 
-	guard(spinlock_irqsave)(&mcdt->lock);
+	scoped_guard(spinlock_irqsave, &mcdt->lock) {
+		if (chan->dma_enable) {
+			switch (chan->type) {
+			case SPRD_MCDT_ADC_CHAN:
+				sprd_mcdt_adc_dma_enable(mcdt, chan->id, false);
+				sprd_mcdt_adc_fifo_clear(mcdt, chan->id);
+				break;
 
-	if (!chan->dma_enable)
-		return;
+			case SPRD_MCDT_DAC_CHAN:
+				sprd_mcdt_dac_dma_enable(mcdt, chan->id, false);
+				sprd_mcdt_dac_fifo_clear(mcdt, chan->id);
+				break;
 
-	switch (chan->type) {
-	case SPRD_MCDT_ADC_CHAN:
-		sprd_mcdt_adc_dma_enable(mcdt, chan->id, false);
-		sprd_mcdt_adc_fifo_clear(mcdt, chan->id);
-		break;
+			default:
+				break;
+			}
 
-	case SPRD_MCDT_DAC_CHAN:
-		sprd_mcdt_dac_dma_enable(mcdt, chan->id, false);
-		sprd_mcdt_dac_fifo_clear(mcdt, chan->id);
-		break;
-
-	default:
-		break;
+			chan->dma_enable = false;
+			was_enabled = true;
+		}
 	}
 
-	chan->dma_enable = false;
+	if (was_enabled)
+		pm_runtime_put(mcdt->dev);
 }
 EXPORT_SYMBOL_GPL(sprd_mcdt_chan_dma_disable);
 
@@ -883,6 +904,7 @@ EXPORT_SYMBOL_GPL(sprd_mcdt_free_chan);
 static void sprd_mcdt_init_chans(struct sprd_mcdt_dev *mcdt,
 				 struct resource *res)
 {
+	phys_addr_t dma_base = res->start - mcdt->ap_addr_offset;
 	int i;
 
 	for (i = 0; i < MCDT_CHANNEL_NUM; i++) {
@@ -891,11 +913,11 @@ static void sprd_mcdt_init_chans(struct sprd_mcdt_dev *mcdt,
 		if (i < MCDT_ADC_CHANNEL_NUM) {
 			chan->id = i;
 			chan->type = SPRD_MCDT_ADC_CHAN;
-			chan->fifo_phys = res->start + MCDT_CH0_RXD + i * 4;
+			chan->fifo_phys = dma_base + MCDT_CH0_RXD + i * 4;
 		} else {
 			chan->id = i - MCDT_ADC_CHANNEL_NUM;
 			chan->type = SPRD_MCDT_DAC_CHAN;
-			chan->fifo_phys = res->start + MCDT_CH0_TXD +
+			chan->fifo_phys = dma_base + MCDT_CH0_TXD +
 				(i - MCDT_ADC_CHANNEL_NUM) * 4;
 		}
 
@@ -906,6 +928,27 @@ static void sprd_mcdt_init_chans(struct sprd_mcdt_dev *mcdt,
 			list_add_tail(&chan->list, &sprd_mcdt_chan_list);
 	}
 }
+
+static int sprd_mcdt_runtime_suspend(struct device *dev)
+{
+	struct sprd_mcdt_dev *mcdt = dev_get_drvdata(dev);
+
+	clk_disable_unprepare(mcdt->clk);
+
+	return 0;
+}
+
+static int sprd_mcdt_runtime_resume(struct device *dev)
+{
+	struct sprd_mcdt_dev *mcdt = dev_get_drvdata(dev);
+
+	return clk_prepare_enable(mcdt->clk);
+}
+
+static DEFINE_RUNTIME_DEV_PM_OPS(sprd_mcdt_pm_ops,
+				 sprd_mcdt_runtime_suspend,
+				 sprd_mcdt_runtime_resume,
+				 NULL);
 
 static int sprd_mcdt_probe(struct platform_device *pdev)
 {
@@ -921,9 +964,20 @@ static int sprd_mcdt_probe(struct platform_device *pdev)
 	if (IS_ERR(mcdt->base))
 		return PTR_ERR(mcdt->base);
 
+	mcdt->clk = devm_clk_get_optional(&pdev->dev, NULL);
+	if (IS_ERR(mcdt->clk))
+		return PTR_ERR(mcdt->clk);
+
+	of_property_read_u32(pdev->dev.of_node, "sprd,ap-addr-offset",
+			     &mcdt->ap_addr_offset);
+
 	mcdt->dev = &pdev->dev;
 	spin_lock_init(&mcdt->lock);
 	platform_set_drvdata(pdev, mcdt);
+
+	ret = devm_pm_runtime_enable(&pdev->dev);
+	if (ret)
+		return ret;
 
 	irq = platform_get_irq(pdev, 0);
 	if (irq < 0)
@@ -961,6 +1015,7 @@ static struct platform_driver sprd_mcdt_driver = {
 	.driver = {
 		.name = "sprd-mcdt",
 		.of_match_table = sprd_mcdt_of_match,
+		.pm = pm_ptr(&sprd_mcdt_pm_ops),
 	},
 };
 
