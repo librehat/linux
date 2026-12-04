@@ -178,8 +178,6 @@ static int vbc_tx_mux_put(struct snd_kcontrol *kcontrol,
 	vbc->params.mux_tx[e->shift_l].value = value;
 	vbc->params.iis_do[value].value = e->shift_l;
 
-	snd_soc_dapm_mux_update_power(dapm, kcontrol, value, e, NULL);
-
 	ret = vbc_cmd_set_ctrl(vbc, VBC_CTL_MUX_IIS_TX, e->shift_l, value);
 	if (ret)
 		return ret;
@@ -190,9 +188,13 @@ static int vbc_tx_mux_put(struct snd_kcontrol *kcontrol,
 
 	if (value < VBC_NUM_IIS_CONTROLLERS && vbc->iis_master[value]) {
 		vbc->params.iis_do[VBC_IIS_PORT_MST_IIS0].value = e->shift_l;
-		return vbc_cmd_set_ctrl(vbc, VBC_CTL_IIS_PORT_DO,
-					VBC_IIS_PORT_MST_IIS0, e->shift_l);
+		ret = vbc_cmd_set_ctrl(vbc, VBC_CTL_IIS_PORT_DO,
+				       VBC_IIS_PORT_MST_IIS0, e->shift_l);
+		if (ret)
+			return ret;
 	}
+
+	snd_soc_dapm_mux_update_power(dapm, kcontrol, value, e, NULL);
 
 	return 0;
 }
@@ -218,7 +220,7 @@ static int vbc_rx_mux_put(struct snd_kcontrol *kcontrol,
 	struct snd_soc_component *c = snd_soc_dapm_to_component(dapm);
 	struct sprd_vbc_priv *vbc = dev_get_drvdata(c->dev);
 	unsigned int value = ucontrol->value.integer.value[0];
-	int i;
+	int i, ret;
 
 	if (value > VBC_NUM_IIS_PORT_IDS)
 		return -EINVAL;
@@ -233,9 +235,13 @@ static int vbc_rx_mux_put(struct snd_kcontrol *kcontrol,
 	vbc->params.mux_rx[e->shift_l].value = value;
 	vbc->iis_rx[value] = e->shift_l;
 
+	ret = vbc_cmd_set_ctrl(vbc, VBC_CTL_MUX_IIS_RX, e->shift_l, value);
+	if (ret)
+		return ret;
+
 	snd_soc_dapm_mux_update_power(dapm, kcontrol, value, e, NULL);
 
-	return vbc_cmd_set_ctrl(vbc, VBC_CTL_MUX_IIS_RX, e->shift_l, value);
+	return 0;
 }
 
 static int vbc_voice_mute_get(struct snd_kcontrol *kcontrol,
