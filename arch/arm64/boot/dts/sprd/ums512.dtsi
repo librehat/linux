@@ -1398,7 +1398,7 @@
 			};
 
 			mailbox: mailbox@a0000 {
-				compatible = "sprd,ums9230-mailbox";
+				compatible = "sprd,ums512-mailbox";
 				reg = <0xa0000 0x8000>,
 				      <0xa8000 0x8000>;
 				#mbox-cells = <1>;

@@ -282,6 +282,18 @@ static int sprd_mbox_startup(struct mbox_chan *chan)
 		/* Select outbox FIFO mode and reset the outbox FIFO status */
 		writel(0x0, priv->outbox_base + SPRD_MBOX_FIFO_RST);
 
+		/* Clear any stale inbox delivery/overflow and IRQ status */
+		if (priv->info->version == SPRD_MBOX_R2) {
+			writel(SPRD_INBOX_R2_FIFO_OVERFLOW_DELIVER_RST,
+			       priv->inbox_base + SPRD_MBOX_FIFO_RST);
+		} else {
+			val = readl(priv->inbox_base + SPRD_MBOX_FIFO_STS);
+			writel(val & (SPRD_INBOX_FIFO_DELIVER_MASK |
+				      SPRD_INBOX_FIFO_OVERLOW_MASK),
+			       priv->inbox_base + SPRD_MBOX_FIFO_RST);
+		}
+		writel(SPRD_MBOX_IRQ_CLR, priv->inbox_base + SPRD_MBOX_IRQ_STS);
+
 		/* Enable inbox FIFO delivery interrupt */
 		val = SPRD_INBOX_FIFO_IRQ_MASK;
 		val &= ~SPRD_INBOX_FIFO_DELIVER_IRQ;
@@ -439,6 +451,11 @@ static const struct sprd_mbox_info sc9863a_mbox_info = {
 	.supp_id = 7,
 };
 
+static const struct sprd_mbox_info ums512_mbox_info = {
+	.version = SPRD_MBOX_R1,
+	.supp_id = 6,
+};
+
 static const struct sprd_mbox_info ums9230_mbox_info = {
 	.version = SPRD_MBOX_R2,
 	.supp_id = 6,
@@ -447,6 +464,7 @@ static const struct sprd_mbox_info ums9230_mbox_info = {
 static const struct of_device_id sprd_mbox_of_match[] = {
 	{ .compatible = "sprd,sc9860-mailbox", .data = &sc9860_mbox_info },
 	{ .compatible = "sprd,sc9863a-mailbox", .data = &sc9863a_mbox_info },
+	{ .compatible = "sprd,ums512-mailbox", .data = &ums512_mbox_info },
 	{ .compatible = "sprd,ums9230-mailbox", .data = &ums9230_mbox_info },
 	{ },
 };
