@@ -193,6 +193,7 @@ struct ums512_cpudvfs {
 	struct regmap *anlg_g2;
 	struct regmap *anlg_g3;
 	struct i2c_adapter *i2c_adap;
+	struct clk *clk;
 	u32 mod_clk_khz;
 
 	const struct ums512_opp *opps[2];
@@ -1108,6 +1109,7 @@ static int ums512_cpudvfs_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	dvfs->clk = clk;
 	dvfs->mod_clk_khz = clk_get_rate(clk) / 1000;
 	if (!dvfs->mod_clk_khz)
 		dvfs->mod_clk_khz = UMS512_DEFAULT_MOD_CLK_KHZ;
@@ -1153,6 +1155,28 @@ static void ums512_cpudvfs_remove(struct platform_device *pdev)
 	ums512_dvfs_dev = NULL;
 }
 
+static int ums512_cpudvfs_suspend(struct device *dev)
+{
+	struct ums512_cpudvfs *dvfs = dev_get_drvdata(dev);
+
+	clk_disable_unprepare(dvfs->clk);
+	return 0;
+}
+
+static int ums512_cpudvfs_resume(struct device *dev)
+{
+	struct ums512_cpudvfs *dvfs = dev_get_drvdata(dev);
+	int ret;
+
+	ret = clk_prepare_enable(dvfs->clk);
+	if (ret) {
+		dev_err(dev, "failed to re-enable top-dvfs clock: %d\n", ret);
+		return ret;
+	}
+
+	return 0;
+}
+
 static int ums512_cpudvfs_resume_noirq(struct device *dev)
 {
 	struct ums512_cpudvfs *dvfs = dev_get_drvdata(dev);
@@ -1164,8 +1188,10 @@ static int ums512_cpudvfs_resume_noirq(struct device *dev)
 	return 0;
 }
 
-static DEFINE_NOIRQ_DEV_PM_OPS(ums512_cpudvfs_pm_ops,
-			       NULL, ums512_cpudvfs_resume_noirq);
+static const struct dev_pm_ops ums512_cpudvfs_pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(ums512_cpudvfs_suspend, ums512_cpudvfs_resume)
+	NOIRQ_SYSTEM_SLEEP_PM_OPS(NULL, ums512_cpudvfs_resume_noirq)
+};
 
 static const struct of_device_id ums512_cpudvfs_of_match[] = {
 	{ .compatible = "sprd,ums512-cpudvfs" },
