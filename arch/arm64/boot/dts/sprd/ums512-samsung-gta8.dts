@@ -496,6 +496,10 @@
 		regulator-ramp-delay = <64000>;
 		regulator-always-on;
 		fcs,suspend-voltage-selector = <1>;
+
+		regulator-state-mem {
+			regulator-off-in-suspend;
+		};
 	};
 };
 
