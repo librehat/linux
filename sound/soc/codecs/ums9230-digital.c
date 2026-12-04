@@ -305,6 +305,7 @@ static const struct dev_pm_ops ums9230_aud_pm_ops = {
 };
 
 static const struct of_device_id ums9230_aud_match_table[] = {
+	{ .compatible = "sprd,ums512-digital-codec" },
 	{ .compatible = "sprd,ums9230-digital-codec" },
 	{ }
 };
