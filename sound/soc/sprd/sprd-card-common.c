@@ -3,12 +3,18 @@
  * Copyright (C) 2025 Otto Pflüger
  */
 
+#include <linux/device.h>
 #include <linux/module.h>
 #include <linux/of_reserved_mem.h>
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
 
 #include "sprd-card-common.h"
+
+static void sprd_card_release_reserved_mem(void *dev)
+{
+	of_reserved_mem_device_release(dev);
+}
 
 static int sprd_hw_params_fixup_24bit(struct snd_soc_pcm_runtime *rtd,
 				      struct snd_pcm_hw_params *params)
@@ -58,9 +64,16 @@ int sprd_card_parse_of(struct snd_soc_card *card)
 	u32 val;
 
 	ret = of_reserved_mem_device_init(card->dev);
-	if (ret)
+	if (ret) {
 		dev_warn(card->dev,
 			 "no reserved DMA memory for sound card device\n");
+	} else {
+		ret = devm_add_action_or_reset(card->dev,
+					       sprd_card_release_reserved_mem,
+					       card->dev);
+		if (ret)
+			return ret;
+	}
 
 	ret = snd_soc_of_parse_card_name(card, "model");
 	if (ret) {
