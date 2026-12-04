@@ -83,8 +83,19 @@
 			no-map;
 		};
 
-		audio-mem@87500000 {
-			reg = <0x00 0x87500000 0x00 0x300000>;
+		audio_dma_region: audio-dma@87500000 {
+			compatible = "shared-dma-pool";
+			reg = <0x00 0x87500000 0x00 0x200000>;
+			no-map;
+		};
+
+		audio_dump_region: audio-dump@87700000 {
+			reg = <0x00 0x87700000 0x00 0x80000>;
+			no-map;
+		};
+
+		audio_fixed_region: audio-fixed@87780000 {
+			reg = <0x00 0x87780000 0x00 0x80000>;
 			no-map;
 		};
 
@@ -507,4 +518,132 @@
 &cpudvfs {
 	cpu1-supply = <&fan53555>;
 	status = "okay";
+};
+
+/* Audio Subsystem (AGDSP, AGCP DMA, MCDT, VBC v4, Digital & SC2730 Codecs, Quad AW88266A) */
+&agdsp {
+	memory-region = <&audio_fixed_region>;
+	status = "okay";
+};
+
+&agcp_dma {
+	status = "okay";
+};
+
+&mcdt {
+	status = "okay";
+};
+
+&sprd_pcm {
+	memory-region = <&audio_dma_region>;
+	status = "okay";
+};
+
+&vbc {
+	memory-region = <&audio_dma_region>;
+	status = "okay";
+};
+
+&dig_codec {
+	status = "okay";
+};
+
+&sc2730_codec {
+	status = "okay";
+};
+
+&i2c3 {
+	status = "okay";
+
+	aw88266a_lu: amplifier@34 {
+		compatible = "awinic,aw88266", "awinic,aw88261";
+		reg = <0x34>;
+		reset-gpios = <&ap_gpio 51 GPIO_ACTIVE_LOW>;
+		awinic,audio-channel = <0>;
+		sound-name-prefix = "SpkLU";
+		#sound-dai-cells = <0>;
+	};
+
+	aw88266a_rd: amplifier@35 {
+		compatible = "awinic,aw88266", "awinic,aw88261";
+		reg = <0x35>;
+		reset-gpios = <&ap_gpio 51 GPIO_ACTIVE_LOW>;
+		awinic,audio-channel = <1>;
+		sound-name-prefix = "SpkRD";
+		#sound-dai-cells = <0>;
+	};
+
+	aw88266a_ru: amplifier@36 {
+		compatible = "awinic,aw88266", "awinic,aw88261";
+		reg = <0x36>;
+		reset-gpios = <&ap_gpio 51 GPIO_ACTIVE_LOW>;
+		awinic,audio-channel = <2>;
+		sound-name-prefix = "SpkRU";
+		#sound-dai-cells = <0>;
+	};
+
+	aw88266a_ld: amplifier@37 {
+		compatible = "awinic,aw88266", "awinic,aw88261";
+		reg = <0x37>;
+		reset-gpios = <&ap_gpio 51 GPIO_ACTIVE_LOW>;
+		awinic,audio-channel = <3>;
+		sound-name-prefix = "SpkLD";
+		#sound-dai-cells = <0>;
+	};
+};
+
+&sound {
+	model = "samsung-gta8";
+	memory-region = <&audio_dma_region>;
+	widgets =
+		"Headphone", "Headphones",
+		"Speaker", "Speaker",
+		"Microphone", "Internal Mic",
+		"Microphone", "Back Mic",
+		"Microphone", "Headset Mic";
+	audio-routing =
+		"Headphones", "HPL_OUT",
+		"Headphones", "HPR_OUT",
+		"Speaker", "SpkLU DAC Output",
+		"Speaker", "SpkRD DAC Output",
+		"Speaker", "SpkRU DAC Output",
+		"Speaker", "SpkLD DAC Output",
+		"MIC_IN", "Internal Mic",
+		"MIC2_IN", "Back Mic",
+		"HPMIC_IN", "Headset Mic";
+	status = "okay";
+
+	iis0-dai-link {
+		link-name = "IIS0";
+		dai-format = "i2s";
+		frame-inversion;
+		sprd,fixed-fmt = <24>;
+
+		codec {
+			sound-dai = <&dig_codec 0>, <&sc2730_codec 0>;
+		};
+	};
+
+	iis1-dai-link {
+		link-name = "IIS1";
+		dai-format = "i2s";
+		frame-inversion;
+		sprd,fixed-fmt = <24>;
+
+		codec {
+			sound-dai = <&dig_codec 1>, <&sc2730_codec 1>;
+		};
+	};
+
+	iis2-dai-link {
+		link-name = "IIS2";
+		dai-format = "i2s";
+		sprd,iis-master;
+		sprd,fixed-fmt = <16>;
+
+		codec {
+			sound-dai = <&aw88266a_lu>, <&aw88266a_rd>,
+				    <&aw88266a_ru>, <&aw88266a_ld>;
+		};
+	};
 };
