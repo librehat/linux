@@ -139,7 +139,10 @@ int sprd_card_parse_of(struct snd_soc_card *card)
 		}
 
 		link->dai_fmt = snd_soc_daifmt_parse_format(np, NULL);
-		link->dai_fmt |= SND_SOC_DAIFMT_CBP_CFP;
+		if (of_property_read_bool(np, "sprd,iis-master"))
+			link->dai_fmt |= SND_SOC_DAIFMT_CBC_CFC;
+		else
+			link->dai_fmt |= SND_SOC_DAIFMT_CBP_CFP;
 
 		codec = of_get_child_by_name(np, "codec");
 		if (codec) {

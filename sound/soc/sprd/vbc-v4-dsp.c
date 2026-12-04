@@ -3,12 +3,17 @@
  * Copyright (C) 2026 Otto Pflüger
  */
 
+#include <linux/bitfield.h>
+#include <linux/bits.h>
 #include <linux/dmaengine.h>
 #include <linux/firmware.h>
+#include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
+#include <linux/regmap.h>
 #include <linux/soc/sprd/agdsp.h>
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
@@ -16,6 +21,16 @@
 #include "sprd-mcdt.h"
 #include "sprd-pcm-dma.h"
 #include "vbc-v4-dsp.h"
+
+#define VBC_IIS_PORT_MST_IIS0		4
+#define VBC_MASTER_EXTERNAL		0
+#define VBC_MASTER_INTERNAL		1
+
+#define AUDCP_AHB_SYS_CTRL		0x003c
+
+#define PIN_IIS_MATRIX_MTX_CFG		0x000c
+#define PIN_IIS_INF1_SYS_SEL_MASK	GENMASK(9, 6)
+#define PIN_IIS_INF1_VBC_IISM0		FIELD_PREP(PIN_IIS_INF1_SYS_SEL_MASK, 0x0f)
 
 enum {
 	/* frontend DAI IDs are defined by DSP (see vbc-v4-dsp.h) */
@@ -30,6 +45,8 @@ enum {
 struct sprd_vbc_priv {
 	struct device *dev;
 	struct sprd_agdsp_ipc *ipc;
+	struct regmap *audcp_ahb_regs;
+	struct regmap *pin_ctrl_regs;
 	struct sprd_mcdt_chan *mcdt_voice_capture;
 	struct sprd_mcdt_chan *mcdt_playback;
 	struct sprd_mcdt_chan *mcdt_capture;
@@ -39,6 +56,8 @@ struct sprd_vbc_priv {
 	u32 iis_rx[VBC_NUM_IIS_PORT_IDS];
 	u32 current_fe_tx[VBC_NUM_TX_IDS];
 	u32 current_fe_rx[VBC_NUM_RX_IDS];
+	bool iis_master[VBC_NUM_IIS_CONTROLLERS];
+	bool iis_master_active[VBC_NUM_IIS_CONTROLLERS];
 	u8 voice_mute;
 	u8 voice_started;
 };
@@ -116,14 +135,16 @@ static const char * const vbc_iis_enum_texts[] = { "IIS0", "IIS1", "IIS2", "IIS3
 			.channels_min = 1,                  \
 			.channels_max = 2,                  \
 			.rates = SPRD_PCM_RATES,            \
-			.formats = SNDRV_PCM_FMTBIT_S16_LE, \
+			.formats = SNDRV_PCM_FMTBIT_S16_LE | \
+				   SNDRV_PCM_FMTBIT_S24_LE, \
 		},                                          \
 		.capture = {                                \
 			.stream_name = #_id " Capture",     \
 			.channels_min = 1,                  \
 			.channels_max = 2,                  \
 			.rates = SPRD_PCM_RATES,            \
-			.formats = SNDRV_PCM_FMTBIT_S16_LE, \
+			.formats = SNDRV_PCM_FMTBIT_S16_LE | \
+				   SNDRV_PCM_FMTBIT_S24_LE, \
 		},                                          \
 		.ops = &sprd_be_dai_ops,                    \
 	}
@@ -163,7 +184,17 @@ static int vbc_tx_mux_put(struct snd_kcontrol *kcontrol,
 	if (ret)
 		return ret;
 
-	return vbc_cmd_set_ctrl(vbc, VBC_CTL_IIS_PORT_DO, value, e->shift_l);
+	ret = vbc_cmd_set_ctrl(vbc, VBC_CTL_IIS_PORT_DO, value, e->shift_l);
+	if (ret)
+		return ret;
+
+	if (value < VBC_NUM_IIS_CONTROLLERS && vbc->iis_master[value]) {
+		vbc->params.iis_do[VBC_IIS_PORT_MST_IIS0].value = e->shift_l;
+		return vbc_cmd_set_ctrl(vbc, VBC_CTL_IIS_PORT_DO,
+					VBC_IIS_PORT_MST_IIS0, e->shift_l);
+	}
+
+	return 0;
 }
 
 static int vbc_rx_mux_get(struct snd_kcontrol *kcontrol,
@@ -805,6 +836,34 @@ static int sprd_vbc_config_iis_rx(struct sprd_vbc_priv *vbc, int idx, u32 width,
 	return vbc_cmd_set_ctrl(vbc, VBC_CTL_IIS_RX_LRMOD_SEL, idx, lrmod);
 }
 
+static int sprd_vbc_be_startup(struct snd_pcm_substream *substream,
+			       struct snd_soc_dai *be_dai)
+{
+	struct sprd_vbc_priv *vbc = dev_get_drvdata(be_dai->dev);
+
+	return pm_runtime_resume_and_get(vbc->dev);
+}
+
+static void sprd_vbc_be_shutdown(struct snd_pcm_substream *substream,
+				 struct snd_soc_dai *be_dai)
+{
+	struct sprd_vbc_priv *vbc = dev_get_drvdata(be_dai->dev);
+	int iis_id = be_dai->id - VBC_IIS0;
+	int ret;
+
+	if (iis_id >= 0 && iis_id < VBC_NUM_IIS_CONTROLLERS &&
+	    vbc->iis_master[iis_id] && vbc->iis_master_active[iis_id]) {
+		vbc->params.iis_master.enable = 0;
+		ret = vbc_cmd_set_ctrl(vbc, VBC_CTL_IIS_MASTER_START, 0, 0);
+		if (ret)
+			dev_err(be_dai->dev,
+				"failed to stop IIS master: %d\n", ret);
+		vbc->iis_master_active[iis_id] = false;
+	}
+
+	pm_runtime_put(vbc->dev);
+}
+
 static int sprd_vbc_be_hw_params(struct snd_pcm_substream *substream,
 				 struct snd_pcm_hw_params *params,
 				 struct snd_soc_dai *be_dai)
@@ -850,20 +909,85 @@ static int sprd_vbc_be_hw_params(struct snd_pcm_substream *substream,
 		}
 	}
 
+	if (iis_id >= 0 && iis_id < VBC_NUM_IIS_CONTROLLERS) {
+		if (!vbc->iis_master[iis_id]) {
+			if (vbc->audcp_ahb_regs && iis_id <= 1)
+				regmap_set_bits(vbc->audcp_ahb_regs,
+						AUDCP_AHB_SYS_CTRL,
+						BIT(iis_id));
+
+			ret = vbc_cmd_set_ctrl(vbc, VBC_CTL_EXT_INNER_IIS_MST_SEL,
+					       iis_id, VBC_MASTER_EXTERNAL);
+			if (ret)
+				return ret;
+		} else {
+			u32 mst_width = width;
+
+			if (vbc->pin_ctrl_regs)
+				regmap_update_bits(vbc->pin_ctrl_regs,
+						   PIN_IIS_MATRIX_MTX_CFG,
+						   PIN_IIS_INF1_SYS_SEL_MASK,
+						   PIN_IIS_INF1_VBC_IISM0);
+
+			ret = vbc_cmd_set_ctrl(vbc, VBC_CTL_EXT_INNER_IIS_MST_SEL,
+					       iis_id, VBC_MASTER_INTERNAL);
+			if (ret)
+				return ret;
+
+			for (i = 0; i < VBC_NUM_TX_IDS; i++) {
+				if (vbc->params.mux_tx[i].value != iis_id)
+					continue;
+
+				vbc->params.iis_do[VBC_IIS_PORT_MST_IIS0].value = i;
+				ret = vbc_cmd_set_ctrl(vbc, VBC_CTL_IIS_PORT_DO,
+						       VBC_IIS_PORT_MST_IIS0, i);
+				if (ret)
+					return ret;
+			}
+
+			ret = sprd_agdsp_send_cmd(vbc->ipc, AGDSP_CH_VBC_CTL,
+						  VBC_DSP_IO_KCTL_SET,
+						  VBC_CTL_IIS_MASTER_WIDTH_SET,
+						  -1, &mst_width,
+						  sizeof(mst_width));
+			if (ret)
+				return ret;
+
+			if (!vbc->iis_master_active[iis_id]) {
+				vbc->params.iis_master.enable = 1;
+				ret = vbc_cmd_set_ctrl(vbc,
+						       VBC_CTL_IIS_MASTER_START,
+						       0, 1);
+				if (ret)
+					return ret;
+				vbc->iis_master_active[iis_id] = true;
+			}
+		}
+	}
+
 	return 0;
 }
 
 static int sprd_vbc_be_set_fmt(struct snd_soc_dai *be_dai, unsigned int fmt)
 {
 	struct sprd_vbc_priv *vbc = dev_get_drvdata(be_dai->dev);
+	bool master;
 	u32 lrmod;
+	int iis_id;
 
 	if ((fmt & SND_SOC_DAIFMT_FORMAT_MASK) != SND_SOC_DAIFMT_I2S)
 		return -EINVAL;
 
-	/* I2S master mode is not implemented yet */
-	if ((fmt & SND_SOC_DAIFMT_CLOCK_PROVIDER_MASK) != SND_SOC_DAIFMT_BC_FC)
+	switch (fmt & SND_SOC_DAIFMT_CLOCK_PROVIDER_MASK) {
+	case SND_SOC_DAIFMT_BC_FC:
+		master = false;
+		break;
+	case SND_SOC_DAIFMT_BP_FP:
+		master = true;
+		break;
+	default:
 		return -EINVAL;
+	}
 
 	switch (fmt & SND_SOC_DAIFMT_INV_MASK) {
 	case SND_SOC_DAIFMT_NB_NF:
@@ -876,8 +1000,14 @@ static int sprd_vbc_be_set_fmt(struct snd_soc_dai *be_dai, unsigned int fmt)
 		return -EINVAL;
 	}
 
-	WARN_ON(be_dai->id < VBC_IIS0);
-	vbc->iis_lrmod[be_dai->id - VBC_IIS0] = lrmod;
+	iis_id = be_dai->id - VBC_IIS0;
+	WARN_ON(iis_id < 0);
+	vbc->iis_lrmod[iis_id] = lrmod;
+	if (iis_id >= 0 && iis_id < VBC_NUM_IIS_CONTROLLERS) {
+		vbc->iis_master[iis_id] = master;
+		vbc->params.mst_sel[iis_id].value =
+			master ? VBC_MASTER_INTERNAL : VBC_MASTER_EXTERNAL;
+	}
 
 	/*
 	 * The actual hardware update happens in hw_params() to account
@@ -888,6 +1018,8 @@ static int sprd_vbc_be_set_fmt(struct snd_soc_dai *be_dai, unsigned int fmt)
 }
 
 static const struct snd_soc_dai_ops sprd_be_dai_ops = {
+	.startup = sprd_vbc_be_startup,
+	.shutdown = sprd_vbc_be_shutdown,
 	.hw_params = sprd_vbc_be_hw_params,
 	.set_fmt = sprd_vbc_be_set_fmt,
 };
@@ -1030,6 +1162,32 @@ static int sprd_vbc_probe(struct platform_device *pdev)
 	if (IS_ERR(vbc->ipc))
 		return dev_err_probe(dev, PTR_ERR(vbc->ipc), "failed to get DSP handle\n");
 
+	vbc->audcp_ahb_regs = syscon_regmap_lookup_by_phandle(dev->of_node,
+							      "sprd,syscon-audcp-ahb");
+	if (IS_ERR(vbc->audcp_ahb_regs)) {
+		ret = PTR_ERR(vbc->audcp_ahb_regs);
+		if (ret != -ENODEV && ret != -ENOENT) {
+			dev_err_probe(dev, ret, "failed to get AUDCP AHB syscon\n");
+			goto free_ipc;
+		}
+		vbc->audcp_ahb_regs = NULL;
+	}
+
+	vbc->pin_ctrl_regs = syscon_regmap_lookup_by_phandle(dev->of_node,
+							     "sprd,syscon-pin-ctrl");
+	if (IS_ERR(vbc->pin_ctrl_regs)) {
+		ret = PTR_ERR(vbc->pin_ctrl_regs);
+		if (ret != -ENODEV && ret != -ENOENT) {
+			dev_err_probe(dev, ret, "failed to get pin ctrl syscon\n");
+			goto free_ipc;
+		}
+		vbc->pin_ctrl_regs = NULL;
+	}
+
+	ret = devm_pm_runtime_enable(dev);
+	if (ret)
+		goto free_ipc;
+
 	ret = of_reserved_mem_device_init(dev);
 	if (ret) {
 		dev_err(dev, "cannot get DSP shared memory region\n");
@@ -1084,6 +1242,7 @@ static void sprd_vbc_remove(struct platform_device *pdev)
 }
 
 static const struct of_device_id sprd_vbc_of_match[] = {
+	{ .compatible = "sprd,ums512-vbc" },
 	{ .compatible = "sprd,ums9230-vbc" },
 	{ }
 };
