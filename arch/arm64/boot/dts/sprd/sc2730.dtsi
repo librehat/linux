@@ -125,6 +125,13 @@
 			status = "disabled";
 		};
 
+		sc2730_codec: audio-codec@1000 {
+			compatible = "sprd,sc2730-audio-codec";
+			reg = <0x1000>;
+			#sound-dai-cells = <1>;
+			status = "disabled";
+		};
+
 		vibrator@1b90 {
 			compatible = "sprd,sc2730-vibrator";
 			reg = <0x1b90>;
