@@ -16,6 +16,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/syscore_ops.h>
 
 #define I2C_CTL			0x000
 #define I2C_STATUS		0x014
@@ -81,6 +82,12 @@ struct sprd_i2c_hw {
 	struct i2c_adapter adap;
 	struct device *dev;
 	void __iomem *base;
+	struct clk *clk_i2c;
+	struct clk *clk_en;
+#ifdef CONFIG_PM_SLEEP
+	struct syscore syscore;
+	bool clks_gated;
+#endif
 	u32 src_clk;
 	u32 bus_freq;
 	u32 write_wait_us;
@@ -332,9 +339,13 @@ static int sprd_i2c_hw_clk_init(struct sprd_i2c_hw *i2c_dev)
 	if (!i2c_dev->src_clk)
 		i2c_dev->src_clk = I2C_SOURCE_CLK_26M;
 
+	i2c_dev->clk_en = clk_en;
+	i2c_dev->clk_i2c = clk_i2c;
+
 	/*
-	 * Keep the AON I2C gate and module clock permanently enabled:
-	 * TOPDVFS hardware autonomously drives PMIC writes over HW channels.
+	 * Keep the AON I2C gate and module clock enabled while active:
+	 * TOPDVFS hardware autonomously drives PMIC writes over HW channels,
+	 * and clocks are gated across deep sleep in syscore callbacks.
 	 */
 	ret = clk_prepare_enable(clk_en);
 	if (ret)
@@ -352,6 +363,60 @@ static int sprd_i2c_hw_clk_init(struct sprd_i2c_hw *i2c_dev)
 
 	return devm_add_action_or_reset(i2c_dev->dev, sprd_i2c_hw_clk_disable, clk_i2c);
 }
+
+#ifdef CONFIG_PM_SLEEP
+static int sprd_i2c_hw_syscore_suspend(void *data)
+{
+	struct sprd_i2c_hw *i2c_dev = data;
+	u32 dbg;
+	int ret;
+
+	/*
+	 * Wait briefly for any final TOPDVFS HW-channel transaction (e.g.
+	 * big-cluster CPU_OFF ramp-down) to drain before gating AON I2C.
+	 */
+	ret = readl_poll_timeout_atomic(i2c_dev->base + ARM_DEBUG1, dbg,
+					!(dbg & CHNL_PENDING),
+					I2C_RD_POLL_US, 1000);
+	if (ret) {
+		dev_warn(i2c_dev->dev,
+			 "HW channel still pending on suspend (ARM_DEBUG1=0x%08x), keeping clocks on\n",
+			 dbg);
+		i2c_dev->clks_gated = false;
+		return 0;
+	}
+
+	clk_disable(i2c_dev->clk_i2c);
+	clk_disable(i2c_dev->clk_en);
+	i2c_dev->clks_gated = true;
+
+	return 0;
+}
+
+static void sprd_i2c_hw_syscore_resume(void *data)
+{
+	struct sprd_i2c_hw *i2c_dev = data;
+	int ret;
+
+	if (!i2c_dev->clks_gated)
+		return;
+
+	ret = clk_enable(i2c_dev->clk_en);
+	if (ret)
+		dev_err(i2c_dev->dev, "failed to re-enable gate clock: %d\n", ret);
+
+	ret = clk_enable(i2c_dev->clk_i2c);
+	if (ret)
+		dev_err(i2c_dev->dev, "failed to re-enable i2c clock: %d\n", ret);
+
+	i2c_dev->clks_gated = false;
+}
+
+static const struct syscore_ops sprd_i2c_hw_syscore_ops = {
+	.suspend = sprd_i2c_hw_syscore_suspend,
+	.resume = sprd_i2c_hw_syscore_resume,
+};
+#endif
 
 static int sprd_i2c_hw_probe(struct platform_device *pdev)
 {
@@ -402,6 +467,12 @@ static int sprd_i2c_hw_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to add i2c adapter\n");
 
+#ifdef CONFIG_PM_SLEEP
+	i2c_dev->syscore.ops = &sprd_i2c_hw_syscore_ops;
+	i2c_dev->syscore.data = i2c_dev;
+	register_syscore(&i2c_dev->syscore);
+#endif
+
 	return 0;
 }
 
@@ -409,6 +480,9 @@ static void sprd_i2c_hw_remove(struct platform_device *pdev)
 {
 	struct sprd_i2c_hw *i2c_dev = platform_get_drvdata(pdev);
 
+#ifdef CONFIG_PM_SLEEP
+	unregister_syscore(&i2c_dev->syscore);
+#endif
 	i2c_del_adapter(&i2c_dev->adap);
 }
 
