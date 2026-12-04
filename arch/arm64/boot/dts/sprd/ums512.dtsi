@@ -242,6 +242,37 @@
 		status = "disabled";
 	};
 
+	agdsp: audio-dsp {
+		compatible = "sprd,ums512-agdsp", "sprd,ums9230-agdsp";
+		sprd,syscon-aon-apb = <&aon_apb_regs>;
+		sprd,syscon-pmu-apb = <&pmu_apb_regs>;
+		mboxes = <&mailbox 5>;
+		#power-domain-cells = <0>;
+		status = "disabled";
+	};
+
+	sprd_pcm: audio-platform {
+		compatible = "sprd,pcm-platform";
+		dmas = <&agcp_dma 12>, <&agcp_dma 9>, <&agcp_dma 14>;
+		dma-names = "voice_c", "fast_p", "dspcap_c";
+		status = "disabled";
+	};
+
+	vbc: audio-routing {
+		compatible = "sprd,ums512-vbc", "sprd,ums9230-vbc";
+		sprd,dsp = <&agdsp>;
+		sprd,syscon-audcp-ahb = <&audcp_ahb_regs>;
+		sprd,syscon-pin-ctrl = <&pin_ctrl_regs>;
+		power-domains = <&agdsp>;
+		status = "disabled";
+	};
+
+	sound: sound {
+		compatible = "sprd,ums512-audio-card", "sprd,ums9230-audio-card";
+		sprd,pcm-platform = <&sprd_pcm>;
+		status = "disabled";
+	};
+
 	gpu_opp_table: opp-table-gpu {
 		compatible = "operating-points-v2";
 
@@ -492,6 +523,11 @@
 			reg = <0 0x323f0000 0 0x3000>;
 		};
 
+		pin_ctrl_regs: syscon@32450000 {
+			compatible = "sprd,ums512-glbregs", "syscon";
+			reg = <0 0x32450000 0 0x1000>;
+		};
+
 		aon_apb_regs: syscon@327d0000 {
 			compatible = "sprd,ums512-glbregs", "syscon",
 				     "simple-mfd";
@@ -543,6 +579,16 @@
 			};
 		};
 
+		mcdt: mcdt@33490000 {
+			compatible = "sprd,sc9860-mcdt";
+			reg = <0 0x33490000 0 0x170>;
+			interrupts = <GIC_SPI 182 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&audcpahb_gate CLK_AUDCP_MCDT_EB>;
+			power-domains = <&agdsp>;
+			sprd,ap-addr-offset = <0x32000000>;
+			status = "disabled";
+		};
+
 		audcp_apb_regs: syscon@3350d000 {
 			compatible = "sprd,ums512-glbregs", "syscon",
 				     "simple-mfd";
@@ -558,6 +604,19 @@
 			};
 		};
 
+		agcp_dma: dma-controller@33580000 {
+			compatible = "sprd,ums512-dma", "sprd,sc9860-dma";
+			reg = <0 0x33580000 0 0x4000>;
+			interrupts = <GIC_SPI 180 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&audcpahb_gate CLK_AUDCP_DMA_AP_EB>,
+				 <&audcpahb_gate CLK_AUDCP_DMA_AP_ASHB_EB>;
+			clock-names = "enable", "ashb_eb";
+			power-domains = <&agdsp>;
+			#dma-cells = <1>;
+			dma-channels = <32>;
+			status = "disabled";
+		};
+
 		audcp_ahb_regs: syscon@335e0000 {
 			compatible = "sprd,ums512-glbregs", "syscon",
 				     "simple-mfd";
@@ -571,6 +630,16 @@
 				reg = <0x0 0x300>;
 				#clock-cells = <1>;
 			};
+		};
+
+		dig_codec: audio-codec@33750000 {
+			compatible = "sprd,ums512-digital-codec",
+				     "sprd,ums9230-digital-codec";
+			reg = <0 0x33750000 0 0x1000>;
+			clocks = <&audcpahb_gate CLK_AUDCP_AUD_EB>;
+			power-domains = <&agdsp>;
+			#sound-dai-cells = <1>;
+			status = "disabled";
 		};
 
 		gpu_apb_regs: syscon@60100000 {
@@ -1326,6 +1395,19 @@
 				interrupt-controller;
 				#interrupt-cells = <2>;
 				interrupts = <GIC_SPI 61 IRQ_TYPE_LEVEL_HIGH>;
+			};
+
+			mailbox: mailbox@a0000 {
+				compatible = "sprd,ums9230-mailbox";
+				reg = <0xa0000 0x8000>,
+				      <0xa8000 0x8000>;
+				#mbox-cells = <1>;
+				clocks = <&aonapb_gate CLK_MBOX_EB>;
+				clock-names = "enable";
+				interrupts = <GIC_SPI 82 IRQ_TYPE_LEVEL_HIGH>,
+					     <GIC_SPI 83 IRQ_TYPE_LEVEL_HIGH>,
+					     <GIC_SPI 84 IRQ_TYPE_LEVEL_HIGH>;
+				interrupt-names = "inbox", "outbox", "supp-outbox";
 			};
 
 			adi_bus: spi@100000 {
