@@ -9,6 +9,8 @@
 //
 
 #include <linux/cleanup.h>
+#include <linux/delay.h>
+#include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/firmware.h>
 #include <linux/bitops.h>
@@ -29,6 +31,14 @@ static const struct regmap_config aw88261_remap_config = {
 	.val_format_endian = REGMAP_ENDIAN_BIG,
 };
 
+static DEFINE_MUTEX(aw88261_reset_lock);
+static bool aw88261_reset_done;
+
+static bool aw88261_is_2013(const struct aw_device *aw_dev)
+{
+	return aw_dev->chip_id == AW88266_CHIP_ID;
+}
+
 static void aw88261_dev_set_volume(struct aw_device *aw_dev, unsigned int value)
 {
 	unsigned int volume = min(value, (unsigned int)AW88261_MUTE_VOL);
@@ -39,6 +49,13 @@ static void aw88261_dev_set_volume(struct aw_device *aw_dev, unsigned int value)
 
 static void aw88261_dev_i2s_tx_enable(struct aw_device *aw_dev, bool flag)
 {
+	if (aw88261_is_2013(aw_dev)) {
+		if (!flag)
+			regmap_update_bits(aw_dev->regmap, AW88261_I2SCTRL1_REG,
+					   ~AW88266_I2STXEN_MASK, 0);
+		return;
+	}
+
 	if (flag)
 		regmap_update_bits(aw_dev->regmap, AW88261_I2SCFG1_REG,
 			~AW88261_I2STXEN_MASK, AW88261_I2STXEN_ENABLE_VALUE);
@@ -155,8 +172,14 @@ static int aw88261_dev_configure_syspll(struct aw88261 *aw88261)
 		return ret;
 
 	/* PLL divider must be used for 8/16/32 kHz modes */
-	ret = regmap_update_bits(aw_dev->regmap, AW88261_PLLCTRL1_REG,
-			~AW88261_CCO_MUX_MASK, aw88261->cco_mux_value);
+	if (aw88261_is_2013(aw_dev))
+		ret = regmap_update_bits(aw_dev->regmap, AW88266_PLLCTRL3_REG,
+				~AW88266_CCO_MUX_MASK,
+				(aw88261->cco_mux_value == AW88261_CCO_MUX_BYPASS_VALUE) ?
+				AW88266_CCO_MUX_BYPASS_VALUE : AW88266_CCO_MUX_DIVIDED_VALUE);
+	else
+		ret = regmap_update_bits(aw_dev->regmap, AW88261_PLLCTRL1_REG,
+				~AW88261_CCO_MUX_MASK, aw88261->cco_mux_value);
 	if (ret)
 		return ret;
 
@@ -222,6 +245,9 @@ static int aw88261_dev_check_sysst(struct aw_device *aw_dev)
 
 static void aw88261_dev_uls_hmute(struct aw_device *aw_dev, bool uls_hmute)
 {
+	if (aw88261_is_2013(aw_dev))
+		return;
+
 	if (uls_hmute)
 		regmap_update_bits(aw_dev->regmap, AW88261_SYSCTRL_REG,
 				~AW88261_ULS_HMUTE_MASK,
@@ -234,6 +260,9 @@ static void aw88261_dev_uls_hmute(struct aw_device *aw_dev, bool uls_hmute)
 
 static void aw88261_reg_force_set(struct aw88261 *aw88261)
 {
+	if (aw88261_is_2013(aw88261->aw_pa))
+		return;
+
 	if (aw88261->frcset_en == AW88261_FRCSET_ENABLE) {
 		/* set FORCE_PWM */
 		regmap_update_bits(aw88261->regmap, AW88261_BSTCTRL3_REG,
@@ -264,6 +293,15 @@ static int aw88261_dev_get_icalk(struct aw_device *aw_dev, int16_t *icalk)
 	unsigned int reg_val;
 	int ret;
 
+	if (aw88261_is_2013(aw_dev)) {
+		ret = regmap_read(aw_dev->regmap, AW88266_EFRH_REG, &reg_val);
+		if (ret)
+			return ret;
+
+		*icalk = (int16_t)sign_extend32(reg_val & AW88266_EF_GESLP_MASK, 9);
+		return 0;
+	}
+
 	ret = regmap_read(aw_dev->regmap, AW88261_EFRH4_REG, &reg_val);
 	if (ret)
 		return ret;
@@ -291,6 +329,15 @@ static int aw88261_dev_get_vcalk(struct aw_device *aw_dev, int16_t *vcalk)
 	u16 reg_vcalk, reg_vcalkl;
 	unsigned int reg_val;
 	int ret;
+
+	if (aw88261_is_2013(aw_dev)) {
+		ret = regmap_read(aw_dev->regmap, AW88266_EFRM2_REG, &reg_val);
+		if (ret)
+			return ret;
+
+		*vcalk = (int16_t)sign_extend32(reg_val & AW88266_EF_GESLP_MASK, 9);
+		return 0;
+	}
 
 	ret = regmap_read(aw_dev->regmap, AW88261_EFRH3_REG, &reg_val);
 	if (ret)
@@ -384,11 +431,13 @@ static int aw88261_dev_reg_update(struct aw88261 *aw88261,
 			reg_val |= read_val;
 
 			/* enable uls hmute */
-			reg_val &= AW88261_ULS_HMUTE_MASK;
-			reg_val |= AW88261_ULS_HMUTE_ENABLE_VALUE;
+			if (!aw88261_is_2013(aw_dev)) {
+				reg_val &= AW88261_ULS_HMUTE_MASK;
+				reg_val |= AW88261_ULS_HMUTE_ENABLE_VALUE;
+			}
 		}
 
-		if (reg_addr == AW88261_DBGCTRL_REG) {
+		if (!aw88261_is_2013(aw_dev) && reg_addr == AW88261_DBGCTRL_REG) {
 			efcheck_val = reg_val & (~AW88261_EF_DBMD_MASK);
 			if (efcheck_val == AW88261_OR_VALUE)
 				aw88261->efuse_check = AW88261_EF_OR_CHECK;
@@ -397,7 +446,10 @@ static int aw88261_dev_reg_update(struct aw88261 *aw88261,
 		}
 
 		/* i2stxen */
-		if (reg_addr == AW88261_I2SCTRL3_REG) {
+		if (aw88261_is_2013(aw_dev)) {
+			if (reg_addr == AW88261_I2SCTRL1_REG)
+				reg_val &= AW88266_I2STXEN_MASK;
+		} else if (reg_addr == AW88261_I2SCTRL3_REG) {
 			/* close tx */
 			reg_val &= AW88261_I2STXEN_MASK;
 			reg_val |= AW88261_I2STXEN_DISABLE_VALUE;
@@ -1074,6 +1126,9 @@ static int aw88261_frcset_check(struct aw88261 *aw88261)
 	u16 temh, teml, tem;
 	int ret;
 
+	if (aw88261_is_2013(aw88261->aw_pa))
+		return 0;
+
 	ret = regmap_read(aw88261->regmap, AW88261_EFRH3_REG, &reg_val);
 	if (ret)
 		return ret;
@@ -1157,10 +1212,17 @@ static int aw88261_request_firmware_file(struct aw88261 *aw88261)
 	aw88261->aw_pa->fw_status = AW88261_DEV_FW_FAILED;
 
 	ret = device_property_read_string(aw88261->aw_pa->dev, "firmware-name", &fw_name);
-	if (ret)
-		fw_name = AW88261_ACF_FILE;
-
-	ret = request_firmware(&cont, fw_name, aw88261->aw_pa->dev);
+	if (ret) {
+		fw_name = aw88261_is_2013(aw88261->aw_pa) ?
+			AW88266_ACF_FILE : AW88261_PID_ACF_FILE;
+		ret = request_firmware(&cont, fw_name, aw88261->aw_pa->dev);
+		if (ret == -ENOENT && !aw88261_is_2013(aw88261->aw_pa)) {
+			fw_name = AW88261_ACF_FILE;
+			ret = request_firmware(&cont, fw_name, aw88261->aw_pa->dev);
+		}
+	} else {
+		ret = request_firmware(&cont, fw_name, aw88261->aw_pa->dev);
+	}
 	if (ret)
 		return dev_err_probe(aw88261->aw_pa->dev, ret,
 					"load [%s] failed!", fw_name);
@@ -1244,9 +1306,30 @@ static int aw88261_init(struct aw88261 *aw88261, struct i2c_client *i2c, struct 
 	unsigned int chip_id;
 	int ret;
 
-	ret = devm_regulator_get_enable(&i2c->dev, "dvdd");
-	if (ret)
+	ret = devm_regulator_get_enable_optional(&i2c->dev, "dvdd");
+	if (ret && ret != -ENODEV)
 		return dev_err_probe(&i2c->dev, ret, "Failed to enable dvdd supply\n");
+
+	scoped_guard(mutex, &aw88261_reset_lock) {
+		if (!aw88261_reset_done) {
+			struct gpio_desc *reset;
+
+			reset = devm_gpiod_get_optional(&i2c->dev, "reset",
+							GPIOD_OUT_HIGH);
+			if (IS_ERR(reset)) {
+				ret = PTR_ERR(reset);
+				if (ret != -EBUSY)
+					return dev_err_probe(&i2c->dev, ret,
+							     "Failed to get reset gpio\n");
+			} else if (reset) {
+				aw88261->reset_gpio = reset;
+				usleep_range(1000, 2000);
+				gpiod_set_value_cansleep(reset, 0);
+				usleep_range(2000, 3000);
+				aw88261_reset_done = true;
+			}
+		}
+	}
 
 	/* read chip id */
 	ret = regmap_read(regmap, AW88261_ID_REG, &chip_id);
@@ -1254,7 +1337,7 @@ static int aw88261_init(struct aw88261 *aw88261, struct i2c_client *i2c, struct 
 		dev_err(&i2c->dev, "%s read chipid error. ret = %d", __func__, ret);
 		return ret;
 	}
-	if (chip_id != AW88261_CHIP_ID) {
+	if (chip_id != AW88261_CHIP_ID && chip_id != AW88266_CHIP_ID) {
 		dev_err(&i2c->dev, "unsupported device id = %x", chip_id);
 		return -ENXIO;
 	}
@@ -1269,7 +1352,7 @@ static int aw88261_init(struct aw88261 *aw88261, struct i2c_client *i2c, struct 
 	aw_dev->i2c = i2c;
 	aw_dev->regmap = regmap;
 	aw_dev->dev = &i2c->dev;
-	aw_dev->chip_id = AW88261_CHIP_ID;
+	aw_dev->chip_id = chip_id;
 	aw_dev->acf = NULL;
 	aw_dev->prof_info.prof_desc = NULL;
 	aw_dev->prof_info.count = 0;
@@ -1332,12 +1415,14 @@ static int aw88261_i2c_probe(struct i2c_client *i2c)
 
 static const struct i2c_device_id aw88261_i2c_id[] = {
 	{ .name = "aw88261" },
+	{ .name = "aw88266" },
 	{ }
 };
 MODULE_DEVICE_TABLE(i2c, aw88261_i2c_id);
 
 static const struct of_device_id aw88261_of_table[] = {
 	{ .compatible = "awinic,aw88261" },
+	{ .compatible = "awinic,aw88266" },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, aw88261_of_table);
