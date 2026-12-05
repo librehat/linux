@@ -82,17 +82,31 @@
 /* Bits & mask definition for register CTL2 */
 #define SPRD_SPI_DMA_EN			BIT(6)
 
+/* Bits & mask definition for register CTL3 */
+#define SPRD_SPI_FIFO_RX_EMPTY		2
+#define SPRD_SPI_FIFO_RX_FULL		8
+#define SPRD_SPI_RXF_THLD_OFFSET	8
+
 /* Bits & mask definition for register CTL4 */
 #define SPRD_SPI_START_RX		BIT(9)
 #define SPRD_SPI_ONLY_RECV_MASK		GENMASK(8, 0)
 
+/* Bits & mask definition for register CTL5 */
+#define SPRD_SPI_ITVL_NUM		0x09
+
 /* Bits & mask definition for register SPI_INT_CLR */
+#define SPRD_SPI_ALL_INT_CLR		0x33f
 #define SPRD_SPI_RX_END_INT_CLR		BIT(9)
 #define SPRD_SPI_TX_END_INT_CLR		BIT(8)
 
 /* Bits & mask definition for register SPI_INT_RAW */
 #define SPRD_SPI_RX_END_IRQ		BIT(9)
 #define SPRD_SPI_TX_END_IRQ		BIT(8)
+
+/* Bits & mask definition for register CTL6 */
+#define SPRD_SPI_FIFO_TX_EMPTY		2
+#define SPRD_SPI_FIFO_TX_FULL		8
+#define SPRD_SPI_TXF_THLD_OFFSET	8
 
 /* Bits & mask definition for register CTL12 */
 #define SPRD_SPI_SW_RX_REQ		BIT(0)
@@ -132,6 +146,7 @@
 #define SPRD_SPI_MAX_SPEED_HZ		48000000
 #define SPRD_SPI_AUTOSUSPEND_DELAY	100
 #define SPRD_SPI_DMA_STEP		8
+#define SPRD_SPI_MIN_TIMEOUT_US		10000
 
 enum sprd_spi_dma_channel {
 	SPRD_SPI_RX,
@@ -183,34 +198,43 @@ static u32 sprd_spi_transfer_max_timeout(struct sprd_spi *ss,
 	 * There is an interval between data and the data in our SPI hardware,
 	 * so the total transmission time need add the interval time.
 	 */
+	u32 clkd_cycle = SPRD_SPI_FIFO_SIZE * bit_time_us;
 	u32 interval_cycle = SPRD_SPI_FIFO_SIZE * ss->word_delay;
 	u32 interval_time_us = DIV_ROUND_UP(interval_cycle * USEC_PER_SEC,
-					    ss->src_clk);
+					    ss->src_clk) + clkd_cycle;
 
-	return total_time_us + interval_time_us;
+	return max_t(u32, total_time_us + interval_time_us,
+		     SPRD_SPI_MIN_TIMEOUT_US);
 }
 
 static int sprd_spi_wait_for_tx_end(struct sprd_spi *ss, struct spi_transfer *t)
 {
-	u32 val, us;
+	u32 val, sts2, us;
 	int ret;
 
 	us = sprd_spi_transfer_max_timeout(ss, t);
 	ret = readl_relaxed_poll_timeout(ss->base + SPRD_SPI_INT_RAW_STS, val,
 					 val & SPRD_SPI_TX_END_IRQ, 0, us);
 	if (ret) {
-		dev_err(ss->dev, "SPI error, spi send timeout!\n");
+		sts2 = readl_relaxed(ss->base + SPRD_SPI_STS2);
+		dev_err(ss->dev,
+			"SPI error, spi send timeout! (raw=0x%08x sts2=0x%08x len=%u)\n",
+			val, sts2, ss->len);
 		return ret;
 	}
 
-	ret = readl_relaxed_poll_timeout(ss->base + SPRD_SPI_STS2, val,
-					 !(val & SPRD_SPI_TX_BUSY), 0, us);
+	ret = readl_relaxed_poll_timeout(ss->base + SPRD_SPI_STS2, sts2,
+					 !(sts2 & SPRD_SPI_TX_BUSY), 0, us);
 	if (ret) {
-		dev_err(ss->dev, "SPI error, spi busy timeout!\n");
+		val = readl_relaxed(ss->base + SPRD_SPI_INT_RAW_STS);
+		dev_err(ss->dev,
+			"SPI error, spi busy timeout! (raw=0x%08x sts2=0x%08x len=%u)\n",
+			val, sts2, ss->len);
 		return ret;
 	}
 
-	writel_relaxed(SPRD_SPI_TX_END_INT_CLR, ss->base + SPRD_SPI_INT_CLR);
+	writel_relaxed(SPRD_SPI_TX_END_INT_CLR | SPRD_SPI_RX_END_INT_CLR,
+		       ss->base + SPRD_SPI_INT_CLR);
 
 	return 0;
 }
@@ -228,7 +252,8 @@ static int sprd_spi_wait_for_rx_end(struct sprd_spi *ss, struct spi_transfer *t)
 		return ret;
 	}
 
-	writel_relaxed(SPRD_SPI_RX_END_INT_CLR, ss->base + SPRD_SPI_INT_CLR);
+	writel_relaxed(SPRD_SPI_TX_END_INT_CLR | SPRD_SPI_RX_END_INT_CLR,
+		       ss->base + SPRD_SPI_INT_CLR);
 
 	return 0;
 }
@@ -367,10 +392,15 @@ static int sprd_spi_read_bufs_u8(struct sprd_spi *ss, u32 len)
 	u8 *rx_p = (u8 *)ss->rx_buf;
 	int i;
 
-	for (i = 0; i < len; i++)
-		rx_p[i] = readb_relaxed(ss->base + SPRD_SPI_TXD);
+	for (i = 0; i < len; i++) {
+		u8 val = readb_relaxed(ss->base + SPRD_SPI_TXD);
 
-	ss->rx_buf += i;
+		if (rx_p)
+			rx_p[i] = val;
+	}
+
+	if (ss->rx_buf)
+		ss->rx_buf += i;
 	return i;
 }
 
@@ -379,10 +409,15 @@ static int sprd_spi_read_bufs_u16(struct sprd_spi *ss, u32 len)
 	u16 *rx_p = (u16 *)ss->rx_buf;
 	int i;
 
-	for (i = 0; i < len; i++)
-		rx_p[i] = readw_relaxed(ss->base + SPRD_SPI_TXD);
+	for (i = 0; i < len; i++) {
+		u16 val = readw_relaxed(ss->base + SPRD_SPI_TXD);
 
-	ss->rx_buf += i << 1;
+		if (rx_p)
+			rx_p[i] = val;
+	}
+
+	if (ss->rx_buf)
+		ss->rx_buf += i << 1;
 	return i << 1;
 }
 
@@ -391,10 +426,15 @@ static int sprd_spi_read_bufs_u32(struct sprd_spi *ss, u32 len)
 	u32 *rx_p = (u32 *)ss->rx_buf;
 	int i;
 
-	for (i = 0; i < len; i++)
-		rx_p[i] = readl_relaxed(ss->base + SPRD_SPI_TXD);
+	for (i = 0; i < len; i++) {
+		u32 val = readl_relaxed(ss->base + SPRD_SPI_TXD);
 
-	ss->rx_buf += i << 2;
+		if (rx_p)
+			rx_p[i] = val;
+	}
+
+	if (ss->rx_buf)
+		ss->rx_buf += i << 2;
 	return i << 2;
 }
 
@@ -402,12 +442,25 @@ static int sprd_spi_txrx_bufs(struct spi_device *sdev, struct spi_transfer *t)
 {
 	struct sprd_spi *ss = spi_controller_get_devdata(sdev->controller);
 	u32 trans_len = ss->trans_len, len;
+	bool tx_use_rx = ss->trans_mode == SPRD_SPI_TX_MODE &&
+			 !(ss->hw_mode & (SPI_3WIRE | SPI_TX_DUAL));
 	int ret, write_size = 0, read_size = 0;
+
+	/*
+	 * In 4-wire PIO mode, TX-only transfers of 1-2 bytes can stall on
+	 * TX_END_IRQ on UMS512; enable RX_MODE and wait on RX_END_IRQ instead,
+	 * then drain and discard the dummy RX FIFO entries.
+	 */
+	if (tx_use_rx) {
+		u32 val = readl_relaxed(ss->base + SPRD_SPI_CTL1);
+
+		writel_relaxed(val | SPRD_SPI_RX_MODE, ss->base + SPRD_SPI_CTL1);
+	}
 
 	while (trans_len) {
 		len = trans_len > SPRD_SPI_FIFO_SIZE ? SPRD_SPI_FIFO_SIZE :
 			trans_len;
-		if (ss->trans_mode == SPRD_SPI_TX_MODE) {
+		if (ss->trans_mode == SPRD_SPI_TX_MODE && !tx_use_rx) {
 			sprd_spi_set_tx_length(ss, len);
 			write_size += ss->write_bufs(ss, len);
 
@@ -697,7 +750,8 @@ static int sprd_spi_init_hw(struct sprd_spi *ss, struct spi_transfer *t)
 	 */
 	word_delay = clamp_t(u16, d->value, SPRD_SPI_MIN_DELAY_CYCLE,
 			     SPRD_SPI_MAX_DELAY_CYCLE);
-	interval = DIV_ROUND_UP(word_delay - 10, 4);
+	interval = max_t(u16, DIV_ROUND_UP(word_delay - 10, 4),
+			 SPRD_SPI_ITVL_NUM);
 	ss->word_delay = interval * 4 + 10;
 	writel_relaxed(interval, ss->base + SPRD_SPI_CTL5);
 
@@ -720,6 +774,15 @@ static int sprd_spi_init_hw(struct sprd_spi *ss, struct spi_transfer *t)
 		val &= ~SPRD_SPI_DATA_LINE2_EN;
 
 	writel_relaxed(val, ss->base + SPRD_SPI_CTL7);
+
+	/* Clear all interrupt status */
+	writel_relaxed(SPRD_SPI_ALL_INT_CLR, ss->base + SPRD_SPI_INT_CLR);
+
+	/* Set SPI default FIFO thresholds */
+	writel_relaxed((SPRD_SPI_FIFO_TX_EMPTY << SPRD_SPI_TXF_THLD_OFFSET) |
+		       SPRD_SPI_FIFO_TX_FULL, ss->base + SPRD_SPI_CTL6);
+	writel_relaxed((SPRD_SPI_FIFO_RX_EMPTY << SPRD_SPI_RXF_THLD_OFFSET) |
+		       SPRD_SPI_FIFO_RX_FULL, ss->base + SPRD_SPI_CTL3);
 
 	return 0;
 }
