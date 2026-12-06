@@ -239,7 +239,7 @@
 		device-chemistry = "lithium-ion";
 		charge-full-design-microamp-hours = <6804000>;
 		constant-charge-voltage-max-microvolt = <4400000>;
-		constant-charge-current-max-microamp = <2000000>;
+		constant-charge-current-max-microamp = <2900000>;
 		precharge-current-microamp = <180000>;
 		charge-term-current-microamp = <120000>;
 		voltage-min-design-microvolt = <3456000>;
@@ -452,7 +452,7 @@
 		reg = <0x3b>;
 		interrupt-parent = <&ap_gpio>;
 		interrupts = <156 IRQ_TYPE_EDGE_FALLING>;
-		input-current-limit-microamp = <1500000>;
+		input-current-limit-microamp = <2000000>;
 		input-voltage-limit-microvolt = <4500000>;
 		monitored-battery = <&bat>;
 
@@ -478,7 +478,11 @@
 		power-role = "dual";
 		try-power-role = "sink";
 		source-pdos = <PDO_FIXED(5000, 1000, PDO_FIXED_DUAL_ROLE | PDO_FIXED_USB_COMM)>;
-		sink-pdos = <PDO_FIXED(5000, 2000, PDO_FIXED_DUAL_ROLE | PDO_FIXED_USB_COMM)>;
+		sink-pdos = <PDO_FIXED(5000, 2000,
+				       PDO_FIXED_DUAL_ROLE |
+				       PDO_FIXED_USB_COMM |
+				       PDO_FIXED_HIGHER_CAP)
+			     PDO_FIXED(9000, 1670, 0)>;
 		op-sink-microwatt = <10000000>;
 
 		port {
