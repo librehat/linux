@@ -105,8 +105,14 @@
 			no-map;
 		};
 
-		sp-ddr-mem@88000000 {
-			reg = <0x00 0x88000000 0x00 0x300000>;
+		sipc_pmsys_region: smem@88000000 {
+			compatible = "shared-dma-pool";
+			reg = <0x00 0x88000000 0x00 0x40000>;
+			no-map;
+		};
+
+		pmsys_region: pmsys@88040000 {
+			reg = <0x00 0x88040000 0x00 0x2c0000>;
 			no-map;
 		};
 
@@ -231,6 +237,15 @@
 			linux,code = <KEY_VOLUMEDOWN>;
 			wakeup-source;
 			debounce-interval = <2>;
+		};
+
+		switch-hall {
+			label = "Hall Sensor";
+			gpios = <&ap_gpio 84 GPIO_ACTIVE_LOW>;
+			linux,input-type = <EV_SW>;
+			linux,code = <SW_LID>;
+			wakeup-source;
+			debounce-interval = <20>;
 		};
 	};
 
@@ -684,4 +699,24 @@
 				    <&aw88266a_ru>, <&aw88266a_ld>;
 		};
 	};
+};
+
+/* Sensor Hub (Cortex-M4 PMSYS over SIPC) and sensor power rails */
+&pmsys {
+	memory-region = <&pmsys_region>;
+	status = "okay";
+
+	sipc {
+		memory-region = <&sipc_pmsys_region>;
+	};
+};
+
+&vddldo0 {
+	regulator-always-on;
+};
+
+&vddkpled {
+	regulator-min-microvolt = <2800000>;
+	regulator-max-microvolt = <2800000>;
+	regulator-always-on;
 };
