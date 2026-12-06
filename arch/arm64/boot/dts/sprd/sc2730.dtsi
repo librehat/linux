@@ -83,8 +83,14 @@
 				bits = <1 7>;
 			};
 
-			typec_cc1_cc2_cal: calib@1a {
+			typec_cc1_cal: calib@1a,0 {
+				reg = <0x1a 0x1>;
+				bits = <0 5>;
+			};
+
+			typec_cc2_cal: calib@1a,5 {
 				reg = <0x1a 0x2>;
+				bits = <5 5>;
 			};
 
 			pdref_calib: calib@1f {
@@ -122,6 +128,18 @@
 			nvmem-cell-names = "fgu_calib";
 			interrupt-parent = <&sc2730_pmic>;
 			interrupts = <3>;
+			status = "disabled";
+		};
+
+		pmic_typec_pd: pd@e00 {
+			compatible = "sprd,sc2730-pd";
+			reg = <0xe00>, <0x380>;
+			interrupt-parent = <&sc2730_pmic>;
+			interrupts = <9>, <8>;
+			nvmem-cells = <&pdrc_calib>, <&pddelta_calib>, <&pdref_calib>,
+				      <&typec_cc1_cal>, <&typec_cc2_cal>;
+			nvmem-cell-names = "pdrc_calib", "pddelta_calib", "pdref_calib",
+					   "typec_cc1_cal", "typec_cc2_cal";
 			status = "disabled";
 		};
 
