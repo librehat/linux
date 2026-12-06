@@ -304,6 +304,72 @@
 		#size-cells = <2>;
 		ranges;
 
+		pmsys: remoteproc@800000 {
+			compatible = "sprd,ums512-pmsys";
+			reg = <0x0 0x800000 0x0 0x4e000>;
+			dma-ranges = <0x18000000 0x0 0x88000000 0x08000000>;
+			#address-cells = <1>;
+			#size-cells = <1>;
+			sprd,syscon-aon-apb = <&aon_apb_regs>;
+			sprd,iram-data = <
+				0x00003800 0x00000009 0xf44f4818 0xf44f2380
+				0xf04f06c0 0x1d026800 0x1440f44f 0x05a0f44f
+				0x07e0f44f 0x0900f44f 0x0c10f44f 0x8024f8c0
+				0x12f8e882 0xf8df6c02 0xea42a038 0x6402020a
+				0x527cea4f 0x490b6582 0x0e04f101 0x8024f8c1
+				0x12f8e88e 0xea436c0b 0x640b030a 0xf240658a
+				0x60022202 0x4804600a 0x00004687 0x60600000
+				0x20000002 0x60400000 0x10040000
+			>;
+			firmware-name = "sprd/pm_sys.bin";
+			status = "disabled";
+
+			sipc {
+				#address-cells = <1>;
+				#size-cells = <0>;
+				label = "pmsys";
+				mboxes = <&mailbox 1>, <&mailbox 6>;
+
+				channel@4 {
+					reg = <4>;
+					sprd,channel-type = "sbuf";
+					sprd,channel-name = "pm_shub";
+					#address-cells = <1>;
+					#size-cells = <1>;
+					sprd,num-buffers = <2>;
+					sprd,tx-buf-size = <0x180>;
+					sprd,rx-buf-size = <0xb00>;
+
+					rpmsg@0 {
+						compatible = "sprd,shub";
+						reg = <0>, <0>;
+						sprd,channel-name = "shub_main";
+					};
+
+					rpmsg@1 {
+						reg = <1>, <1>;
+						sprd,channel-name = "shub_nowakeup";
+					};
+				};
+
+				channel@5 {
+					reg = <5>;
+					sprd,channel-type = "sbuf";
+					sprd,channel-name = "pm_log";
+					#address-cells = <1>;
+					#size-cells = <1>;
+					sprd,num-buffers = <1>;
+					sprd,tx-buf-size = <0x0>;
+					sprd,rx-buf-size = <0x500>;
+
+					rpmsg@0 {
+						reg = <0>, <0>;
+						sprd,channel-name = "pm_log0";
+					};
+				};
+			};
+		};
+
 		gic: interrupt-controller@12000000 {
 			compatible = "arm,gic-v3";
 			reg = <0x0 0x12000000 0 0x20000>,	/* GICD */
