@@ -3,6 +3,7 @@
  * Copyright (C) 2025 Otto Pflüger
  */
 
+#include <linux/dma-direct.h>
 #include <linux/dma-mapping.h>
 #include <linux/kthread.h>
 #include <linux/mailbox_client.h>
@@ -366,6 +367,47 @@ static struct attribute *sprd_sipc_attrs[] = {
 };
 ATTRIBUTE_GROUPS(sprd_sipc);
 
+static int sprd_sipc_setup_dma_map(struct device *dev, struct device_node *node)
+{
+	struct device_node *np = node;
+	struct bus_dma_region *map;
+	u32 cells[4];
+	int count, ret;
+
+	if (!of_property_present(np, "sprd,smem-remap")) {
+		np = node->parent;
+		if (!np || !of_property_present(np, "sprd,smem-remap"))
+			return 0;
+	}
+
+	count = of_property_count_u32_elems(np, "sprd,smem-remap");
+	if (count != 3 && count != 4) {
+		dev_err(dev, "invalid sprd,smem-remap cell count: %d\n", count);
+		return -EINVAL;
+	}
+
+	ret = of_property_read_u32_array(np, "sprd,smem-remap", cells, count);
+	if (ret)
+		return ret;
+
+	map = kcalloc(2, sizeof(*map), GFP_KERNEL);
+	if (!map)
+		return -ENOMEM;
+
+	map[0].dma_start = cells[0];
+	if (count == 4) {
+		map[0].cpu_start = ((phys_addr_t)cells[1] << 32) | cells[2];
+		map[0].size = cells[3];
+	} else {
+		map[0].cpu_start = cells[1];
+		map[0].size = cells[2];
+	}
+
+	dev->dma_range_map = map;
+
+	return 0;
+}
+
 struct sprd_sipc *sprd_sipc_register(struct device *parent, struct device_node *node)
 {
 	struct sprd_sipc *sipc;
@@ -400,6 +442,12 @@ struct sprd_sipc *sprd_sipc_register(struct device *parent, struct device_node *
 		dev_err(dev, "failed to register\n");
 		put_device(dev);
 		return ERR_PTR(ret);
+	}
+
+	ret = sprd_sipc_setup_dma_map(dev, node);
+	if (ret) {
+		dev_err(dev, "failed to parse sprd,smem-remap: %d\n", ret);
+		goto unregister;
 	}
 
 	ret = of_dma_configure(dev, node->parent, true);
