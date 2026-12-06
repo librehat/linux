@@ -10,6 +10,7 @@
 #include <linux/of.h>
 #include <linux/of_device.h>
 #include <linux/platform_device.h>
+#include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/usb/typec.h>
@@ -1358,6 +1359,11 @@ static int sc27xx_get_vbus_status(struct sc27xx_pd *pd)
 	int ret;
 
 	if (pd->typec_online) {
+		/* vbus may be off when entering source state */
+		if ((pd->state == SC27XX_ATTACHED_SRC ||
+		     pd->state == SC27XX_POWERED_CABLE) && !pd->vbus_on)
+			return 0;
+
 		ret = regmap_read_poll_timeout(pd->regmap,
 					       pd->typec_base + SC27XX_TYPEC_DBG1,
 					       status,
@@ -1365,14 +1371,14 @@ static int sc27xx_get_vbus_status(struct sc27xx_pd *pd)
 					       SC27XX_VBUS_OK_POLL_INTERVAL,
 					       SC27XX_VBUS_OK_TIMEOUT);
 		if (ret < 0) {
-			/* vbus may be off when entering source state */
-			if (pd->state == SC27XX_ATTACHED_SRC && !pd->vbus_on)
-				return 0;
-
 			dev_err(pd->dev, "wait for vbus failed, ret = %d\n", ret);
 			return ret;
 		}
 	} else {
+		/* vbus may be on when leaving source state */
+		if (pd->vbus_on)
+			return 0;
+
 		ret = regmap_read_poll_timeout(pd->regmap,
 					       pd->typec_base + SC27XX_TYPEC_DBG1,
 					       status,
@@ -1380,10 +1386,6 @@ static int sc27xx_get_vbus_status(struct sc27xx_pd *pd)
 					       SC27XX_VBUS_OK_POLL_INTERVAL,
 					       SC27XX_VBUS_OK_TIMEOUT);
 		if (ret < 0) {
-			/* vbus may be on when leaving source state */
-			if (pd->vbus_on)
-				return 0;
-
 			dev_err(pd->dev, "wait for vbus off failed, ret = %d\n", ret);
 			return ret;
 		}
@@ -1415,7 +1417,7 @@ static int sc27xx_pd_check_vbus_cc_status(struct sc27xx_pd *pd)
 	pd->state = val & SC27XX_TYPEC_CURRENT_STATUS;
 
 	if (pd->state == SC27XX_ATTACHED_SNK || pd->state == SC27XX_ATTACHED_SRC ||
-	    pd->state == SC27XX_DEBUG_CABLE)
+	    pd->state == SC27XX_POWERED_CABLE || pd->state == SC27XX_DEBUG_CABLE)
 		pd->typec_online = true;
 	else
 		pd->typec_online = false;
@@ -1449,9 +1451,9 @@ static irqreturn_t sc27xx_typec_irq(int irq, void *dev_id)
 		goto out;
 	}
 
+out:
 	mutex_unlock(&pd->lock);
 
-out:
 	return IRQ_HANDLED;
 }
 
@@ -1489,6 +1491,7 @@ static int sc27xx_pd_efuse_read(struct sc27xx_pd *pd,
 	if (IS_ERR(buf))
 		return PTR_ERR(buf);
 
+	*val = 0;
 	memcpy(val, buf, min(len, sizeof(u16)));
 
 	kfree(buf);
@@ -1610,34 +1613,47 @@ static int sc27xx_pd_probe(struct platform_device *pdev)
 	ret = sc27xx_pd_cal(pd);
 	if (ret) {
 		dev_err(&pdev->dev, "failed to calibrate with efuse data\n");
-		return ret;
+		goto err_put_fwnode;
 	}
 	sc27xx_init_tcpc_dev(pd);
 
-	pd->vbus = devm_regulator_get_exclusive(pd->dev, "vbus");
+	pd->vbus = devm_regulator_get_optional(pd->dev, "vbus");
 	if (IS_ERR(pd->vbus)) {
 		ret = PTR_ERR(pd->vbus);
 		if (ret != -ENODEV) {
-			dev_err(&pdev->dev, "failed to get vbus regulator\n");
-			return ret;
+			dev_err_probe(pd->dev, ret,
+				      "failed to get vbus regulator\n");
+			goto err_put_fwnode;
 		}
 		pd->vbus = NULL;
-	} else {
-		if (regulator_is_enabled(pd->vbus) > 0)
-			regulator_disable(pd->vbus);
+	} else if (regulator_is_enabled(pd->vbus) > 0) {
+		regulator_force_disable(pd->vbus);
 	}
 
-	pd->vconn = devm_regulator_get_exclusive(pd->dev, "vconn");
+	pd->vconn = devm_regulator_get_optional(pd->dev, "vconn");
 	if (IS_ERR(pd->vconn)) {
 		ret = PTR_ERR(pd->vconn);
 		if (ret != -ENODEV) {
-			dev_err(&pdev->dev, "failed to get vconn regulator\n");
-			return ret;
+			dev_err_probe(pd->dev, ret,
+				      "failed to get vconn regulator\n");
+			goto err_put_fwnode;
 		}
 		pd->vconn = NULL;
-	} else {
-		if (regulator_is_enabled(pd->vbus) > 0)
-			regulator_disable(pd->vbus);
+	} else if (regulator_is_enabled(pd->vconn) > 0) {
+		regulator_force_disable(pd->vconn);
+	}
+
+	platform_set_drvdata(pdev, pd);
+	INIT_WORK(&pd->typec_detect_work, sc27xx_pd_detect_typec_work);
+
+	/* Defer initial detection until IRQs and TCPM port are registered. */
+	pd->detect_pending = true;
+
+	pd->tcpm_port = tcpm_register_port(pd->dev, &pd->tcpc);
+	if (IS_ERR(pd->tcpm_port)) {
+		ret = dev_err_probe(pd->dev, PTR_ERR(pd->tcpm_port),
+				    "failed to register tcpm port\n");
+		goto err_put_fwnode;
 	}
 
 	ret = devm_request_threaded_irq(pd->dev, pd_irq, NULL,
@@ -1646,7 +1662,7 @@ static int sc27xx_pd_probe(struct platform_device *pdev)
 					"sc27xx_pd", pd);
 	if (ret < 0) {
 		dev_err(pd->dev, "failed to request irq\n");
-		return ret;
+		goto err_unregister_port;
 	}
 
 	ret = devm_request_threaded_irq(pd->dev, typec_irq, NULL,
@@ -1655,33 +1671,32 @@ static int sc27xx_pd_probe(struct platform_device *pdev)
 					"sc27xx_typec", pd);
 	if (ret < 0) {
 		dev_err(pd->dev, "failed to request typec irq\n");
-		return ret;
+		goto err_unregister_port;
 	}
 
-	platform_set_drvdata(pdev, pd);
-
-	/* typec_detect_work is not initialized yet, so this must be true */
-	pd->detect_pending = true;
-
-	pd->tcpm_port = tcpm_register_port(pd->dev, &pd->tcpc);
-	if (IS_ERR(pd->tcpm_port)) {
-		dev_err(pd->dev, "failed to register tcpm port\n");
-		return PTR_ERR(pd->tcpm_port);
-	}
-
-	INIT_WORK(&pd->typec_detect_work, sc27xx_pd_detect_typec_work);
 	schedule_work(&pd->typec_detect_work);
 
 	sc27xx_typec_int_enable(pd);
 
 	return 0;
+
+err_unregister_port:
+	tcpm_unregister_port(pd->tcpm_port);
+err_put_fwnode:
+	fwnode_handle_put(pd->tcpc.fwnode);
+	return ret;
 }
 
 static void sc27xx_pd_remove(struct platform_device *pdev)
 {
 	struct sc27xx_pd *pd = platform_get_drvdata(pdev);
 
+	regmap_clear_bits(pd->regmap, pd->typec_base + SC27XX_TYPEC_INT_EN,
+			  SC27XX_TYPEC_ATTACH_INT | SC27XX_TYPEC_DETACH_INT);
+	regmap_write(pd->regmap, pd->base + SC27XX_INT_EN, 0);
+	cancel_work_sync(&pd->typec_detect_work);
 	tcpm_unregister_port(pd->tcpm_port);
+	fwnode_handle_put(pd->tcpc.fwnode);
 }
 
 #ifdef CONFIG_PM_SLEEP
