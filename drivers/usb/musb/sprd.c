@@ -8,6 +8,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/io.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
@@ -27,6 +28,7 @@ struct sprd_glue {
 	struct clk *clk;
 	enum usb_role role;
 	enum usb_role role_suspended;
+	struct mutex role_lock;
 	struct usb_role_switch *role_sw;
 	struct regulator *vbus;
 };
@@ -38,8 +40,12 @@ static int sprd_otg_switch_set(struct sprd_glue *glue, enum usb_role role)
 	u8 devctl, power;
 	int ret;
 
-	if (role == glue->role)
+	mutex_lock(&glue->role_lock);
+
+	if (role == glue->role) {
+		mutex_unlock(&glue->role_lock);
 		return 0;
+	}
 
 	devctl = musb_readb(musb->mregs, MUSB_DEVCTL);
 
@@ -124,6 +130,8 @@ static int sprd_otg_switch_set(struct sprd_glue *glue, enum usb_role role)
 
 	glue->role = role;
 
+	mutex_unlock(&glue->role_lock);
+
 	return 0;
 }
 
@@ -197,8 +205,10 @@ static int sprd_musb_set_mode(struct musb *musb, u8 mode)
 		new_role = USB_ROLE_DEVICE;
 		break;
 	case MUSB_OTG:
-		new_role = USB_ROLE_NONE;
-		break;
+		sprd_otg_switch_set(glue, USB_ROLE_NONE);
+		if (!glue->role_sw)
+			return sprd_otg_switch_init(glue);
+		return 0;
 	default:
 		dev_err(glue->dev, "Invalid mode request\n");
 		return -EINVAL;
@@ -213,29 +223,13 @@ static int sprd_musb_init(struct musb *musb)
 {
 	struct device *dev = musb->controller;
 	struct sprd_glue *glue = dev_get_drvdata(dev->parent);
-	int ret;
 
 	glue->musb = musb;
 	musb->phy = glue->phy;
 	musb->is_host = false;
 	musb->isr = sprd_musb_interrupt;
 
-	ret = phy_init(glue->phy);
-	if (ret)
-		return ret;
-
-	if (musb->port_mode == MUSB_OTG) {
-		ret = sprd_otg_switch_init(glue);
-		if (ret)
-			goto err_otg_switch_init;
-	}
-
-	return 0;
-
-err_otg_switch_init:
-	phy_exit(glue->phy);
-
-	return ret;
+	return phy_init(glue->phy);
 }
 
 static int sprd_musb_exit(struct musb *musb)
@@ -244,7 +238,8 @@ static int sprd_musb_exit(struct musb *musb)
 	struct sprd_glue *glue = dev_get_drvdata(dev->parent);
 
 	sprd_otg_switch_set(glue, USB_ROLE_NONE);
-	sprd_otg_switch_exit(glue);
+	if (glue->role_sw)
+		sprd_otg_switch_exit(glue);
 	phy_exit(glue->phy);
 	clk_disable_unprepare(glue->clk);
 
@@ -458,6 +453,9 @@ static int sprd_musb_probe(struct platform_device *pdev)
 		pdata->mode = USB_DR_MODE_PERIPHERAL;
 
 	glue->role = USB_ROLE_NONE;
+	ret = devm_mutex_init(dev, &glue->role_lock);
+	if (ret)
+		return ret;
 
 	glue->phy = devm_of_phy_get_by_index(dev, dev->of_node, 0);
 	if (IS_ERR(glue->phy)) {
@@ -540,6 +538,7 @@ static int sprd_musb_suspend(struct device *dev)
 		musb->flush_irq_work = false;
 		cancel_delayed_work_sync(&musb->finish_resume_work);
 		cancel_delayed_work_sync(&musb->deassert_reset_work);
+		cancel_delayed_work_sync(&musb->gadget_work);
 		timer_delete_sync(&musb->otg_timer);
 	}
 
