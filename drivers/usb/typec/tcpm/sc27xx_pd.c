@@ -614,6 +614,16 @@ static int sc27xx_pd_reset(struct sc27xx_pd *pd, bool clear_tx_id)
 	return 0;
 }
 
+static void sc27xx_pd_clear_construct(struct sc27xx_pd *pd)
+{
+	if (!pd->constructed)
+		return;
+
+	regmap_clear_bits(pd->regmap, pd->typec_base + SC27XX_TYPEC_PD_CFG,
+			  SC27XX_TYPEC_PD_CONSTRUCT);
+	pd->constructed = false;
+}
+
 static int sc27xx_pd_send_hardreset(struct sc27xx_pd *pd)
 {
 	int ret;
@@ -623,6 +633,8 @@ static int sc27xx_pd_send_hardreset(struct sc27xx_pd *pd)
 		dev_err(pd->dev, "cannot PD reset, ret=%d\n", ret);
 		return ret;
 	}
+
+	sc27xx_pd_clear_construct(pd);
 
 	ret = regmap_set_bits(pd->regmap, pd->base + SC27XX_PD_CTRL,
 			      SC27XX_PD_HARD_RESET);
@@ -1223,6 +1235,7 @@ static irqreturn_t sc27xx_pd_irq(int irq, void *dev_id)
 			goto done;
 		}
 
+		sc27xx_pd_clear_construct(pd);
 		tcpm_pd_hard_reset(pd->tcpm_port);
 	}
 
@@ -1441,10 +1454,12 @@ static int sc27xx_pd_check_vbus_cc_status(struct sc27xx_pd *pd)
 	pd->state = val & SC27XX_TYPEC_CURRENT_STATUS;
 
 	if (pd->state == SC27XX_ATTACHED_SNK || pd->state == SC27XX_ATTACHED_SRC ||
-	    pd->state == SC27XX_POWERED_CABLE || pd->state == SC27XX_DEBUG_CABLE)
+	    pd->state == SC27XX_POWERED_CABLE || pd->state == SC27XX_DEBUG_CABLE) {
 		pd->typec_online = true;
-	else
+	} else {
 		pd->typec_online = false;
+		sc27xx_pd_clear_construct(pd);
+	}
 
 	sc27xx_pd_update_header(pd);
 	sc27xx_pd_reset(pd, true);
