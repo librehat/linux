@@ -155,8 +155,10 @@ static int sprd_otg_switch_init(struct sprd_glue *glue)
 	role_sx_desc.get = musb_usb_role_sx_get;
 	role_sx_desc.allow_userspace_control = true;
 	role_sx_desc.fwnode = dev_fwnode(glue->dev);
+	role_sx_desc.udc = glue->musb->controller;
 	role_sx_desc.driver_data = glue;
-	glue->role_sw = usb_role_switch_register(glue->dev, &role_sx_desc);
+	glue->role_sw = usb_role_switch_register(glue->musb->controller,
+						 &role_sx_desc);
 
 	return PTR_ERR_OR_ZERO(glue->role_sw);
 }
