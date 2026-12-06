@@ -14,12 +14,15 @@
 #include <linux/interrupt.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/notifier.h>
 #include <linux/pm.h>
 #include <linux/power_supply.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/regulator/driver.h>
 #include <linux/regulator/of_regulator.h>
+#include <linux/spinlock.h>
+#include <linux/string.h>
 #include <linux/types.h>
 
 #define SGM4154X_MANUFACTURER			"SGMICRO"
@@ -106,6 +109,14 @@
 #define SGM4154X_VSYS_STAT		BIT(0)
 
 #define SGM4154X_CHRG_FAULT		0x09
+#define SGM4154X_CHRG_FAULT_MASK	GENMASK(7, 3)
+#define SGM4154X_CHRG_FAULT_WDT		BIT(7)
+#define SGM4154X_CHRG_FAULT_BOOST	BIT(6)
+#define SGM4154X_CHRG_FAULT_CHRG_MASK	GENMASK(5, 4)
+#define SGM4154X_CHRG_FAULT_INPUT	BIT(4)
+#define SGM4154X_CHRG_FAULT_THERMAL	BIT(5)
+#define SGM4154X_CHRG_FAULT_TIMER	(BIT(5) | BIT(4))
+#define SGM4154X_CHRG_FAULT_BAT_OVP	BIT(3)
 #define SGM4154X_TEMP_MASK		GENMASK(2, 0)
 #define SGM4154X_TEMP_HOT		(BIT(2) | BIT(1))
 #define SGM4154X_TEMP_COLD		(BIT(2) | BIT(0))
@@ -134,6 +145,48 @@
 #define SGM4154X_VINDPM_OS_MASK	 GENMASK(1, 0)
 
 #define SGM4154X_DEFAULT_INPUT_CUR	(500 * 1000)
+
+#define SGM4154X_POLL_INTERVAL_MS	15000
+#define SGM4154X_SETTLE_POLL_MS		500
+#define SGM4154X_SETTLE_MAX_RETRIES	4
+#define SGM4154X_5V_ICHG_MAX_UA		2000000
+#define SGM4154X_RP_DEF_FALLBACK_UA	1500000
+#define SGM4154X_HV_VBUS_THRESH_UV	7500000
+#define SGM4154X_HV_VINDPM_DROP_UV	700000
+#define SGM4154X_SUSPEND_ICHG_MAX_UA	1500000
+#define SGM4154X_SUSPEND_HV_IINDPM_UA	1000000
+#define SGM4154X_SUSPEND_LV_IINDPM_UA	1500000
+#define SGM4154X_UNKNOWN_TEMP_ICHG_UA	1500000
+#define SGM4154X_UNKNOWN_TEMP_HV_ILIM_UA 1000000
+
+/* Software JEITA thresholds in tenths of degC with 3 degC hysteresis */
+#define SGM4154X_TEMP_VALID_MIN_DC	(-300)
+#define SGM4154X_TEMP_VALID_MAX_DC	850
+#define SGM4154X_TEMP_COLD_ENTER_DC	0
+#define SGM4154X_TEMP_COLD_EXIT_DC	30
+#define SGM4154X_TEMP_VCOOL_ENTER_DC	50
+#define SGM4154X_TEMP_VCOOL_EXIT_DC	80
+#define SGM4154X_TEMP_COOL_ENTER_DC	120
+#define SGM4154X_TEMP_COOL_EXIT_DC	150
+#define SGM4154X_TEMP_WARM_ENTER_DC	450
+#define SGM4154X_TEMP_WARM_EXIT_DC	420
+#define SGM4154X_TEMP_HOT_ENTER_DC	500
+#define SGM4154X_TEMP_HOT_EXIT_DC	470
+
+#define SGM4154X_JEITA_VCOOL_ICHG_UA	540000
+#define SGM4154X_JEITA_COOL_ICHG_UA	1500000
+#define SGM4154X_JEITA_WARM_ICHG_UA	1500000
+#define SGM4154X_JEITA_DERATE_VREG_UV	4208000
+
+enum sgm4154x_jeita_zone {
+	SGM4154X_JEITA_UNKNOWN = 0,
+	SGM4154X_JEITA_COLD,
+	SGM4154X_JEITA_VERY_COOL,
+	SGM4154X_JEITA_COOL,
+	SGM4154X_JEITA_NORMAL,
+	SGM4154X_JEITA_WARM,
+	SGM4154X_JEITA_HOT,
+};
 
 struct sgm4154x_init_data {
 	int ilim;	/* input current limit */
@@ -168,6 +221,28 @@ struct sgm4154x_device {
 	bool watchdog_enable;
 	struct workqueue_struct *sgm_monitor_wq;
 	struct delayed_work sgm_delay_work;
+	struct delayed_work policy_work;
+	struct notifier_block psy_nb;
+	spinlock_t psy_name_lock;
+	char tcpm_psy_name[64];
+	char bat_psy_name[64];
+	enum sgm4154x_jeita_zone jeita_zone;
+	bool suspended;
+	bool user_chg_disable;
+	int user_ilim;
+	int user_ichg;
+	int user_vreg;
+	int active_ilim_cap;
+	int active_ichg_cap;
+	int active_vreg_cap;
+	int last_src_uv;
+	int last_ilim;
+	int last_ichg;
+	bool reported_online;
+	bool reported_vbus_gd;
+	u8 reported_chrg_stat;
+	u8 reported_faults;
+	u8 settle_retries;
 };
 
 enum SGM4154X_VINDPM_OS {
@@ -366,6 +441,47 @@ static int sgm4154x_set_input_volt_lim(struct sgm4154x_device *sgm,
 	return ret;
 }
 
+static int sgm4154x_get_input_volt_lim_locked(struct sgm4154x_device *sgm)
+{
+	u32 reg_f, reg_6;
+	unsigned int offset;
+	int ret;
+
+	ret = regmap_read(sgm->regmap, SGM4154X_CHRG_CTRL_F, &reg_f);
+	if (ret)
+		return ret;
+
+	ret = regmap_read(sgm->regmap, SGM4154X_CHRG_CTRL_6, &reg_6);
+	if (ret)
+		return ret;
+
+	switch (FIELD_GET(SGM4154X_VINDPM_OS_MASK, reg_f)) {
+	case VINDPM_OS_3900MV:
+		offset = 3900000;
+		break;
+	case VINDPM_OS_5900MV:
+		offset = 5900000;
+		break;
+	case VINDPM_OS_7500MV:
+		offset = 7500000;
+		break;
+	case VINDPM_OS_10500MV:
+	default:
+		offset = 10500000;
+		break;
+	}
+
+	return offset + FIELD_GET(SGM4154X_VINDPM_V_MASK, reg_6) *
+		SGM4154X_VINDPM_STEP_UV;
+}
+
+static int sgm4154x_get_input_volt_lim(struct sgm4154x_device *sgm)
+{
+	guard(mutex)(&sgm->lock);
+
+	return sgm4154x_get_input_volt_lim_locked(sgm);
+}
+
 static int sgm4154x_set_input_curr_lim(struct sgm4154x_device *sgm, int iindpm)
 {
 	int reg_val;
@@ -506,6 +622,124 @@ static int sgm4154x_disable_charger(struct sgm4154x_device *sgm)
 	return ret;
 }
 
+static bool sgm4154x_is_otg_enabled(struct sgm4154x_device *sgm)
+{
+	u32 reg;
+	int ret;
+
+	ret = regmap_read(sgm->regmap, SGM4154X_CHRG_CTRL_1, &reg);
+	if (ret)
+		return false;
+
+	return !!(reg & SGM4154X_OTG_EN);
+}
+
+static const char *sgm4154x_jeita_zone_name(enum sgm4154x_jeita_zone zone)
+{
+	switch (zone) {
+	case SGM4154X_JEITA_COLD:
+		return "cold";
+	case SGM4154X_JEITA_VERY_COOL:
+		return "very-cool";
+	case SGM4154X_JEITA_COOL:
+		return "cool";
+	case SGM4154X_JEITA_NORMAL:
+		return "normal";
+	case SGM4154X_JEITA_WARM:
+		return "warm";
+	case SGM4154X_JEITA_HOT:
+		return "hot";
+	case SGM4154X_JEITA_UNKNOWN:
+	default:
+		return "unknown";
+	}
+}
+
+static enum sgm4154x_jeita_zone sgm4154x_eval_jeita_zone(enum sgm4154x_jeita_zone prev,
+							 int temp_deci_c)
+{
+	if (temp_deci_c < SGM4154X_TEMP_VALID_MIN_DC ||
+	    temp_deci_c > SGM4154X_TEMP_VALID_MAX_DC)
+		return SGM4154X_JEITA_UNKNOWN;
+
+	if (temp_deci_c < SGM4154X_TEMP_COLD_ENTER_DC ||
+	    (prev == SGM4154X_JEITA_COLD && temp_deci_c < SGM4154X_TEMP_COLD_EXIT_DC))
+		return SGM4154X_JEITA_COLD;
+
+	if (temp_deci_c >= SGM4154X_TEMP_HOT_ENTER_DC ||
+	    (prev == SGM4154X_JEITA_HOT && temp_deci_c > SGM4154X_TEMP_HOT_EXIT_DC))
+		return SGM4154X_JEITA_HOT;
+
+	if (temp_deci_c >= SGM4154X_TEMP_WARM_ENTER_DC ||
+	    ((prev == SGM4154X_JEITA_WARM || prev == SGM4154X_JEITA_HOT) &&
+	     temp_deci_c > SGM4154X_TEMP_WARM_EXIT_DC))
+		return SGM4154X_JEITA_WARM;
+
+	if (temp_deci_c < SGM4154X_TEMP_VCOOL_ENTER_DC ||
+	    ((prev == SGM4154X_JEITA_VERY_COOL || prev == SGM4154X_JEITA_COLD) &&
+	     temp_deci_c < SGM4154X_TEMP_VCOOL_EXIT_DC))
+		return SGM4154X_JEITA_VERY_COOL;
+
+	if (temp_deci_c < SGM4154X_TEMP_COOL_ENTER_DC ||
+	    ((prev == SGM4154X_JEITA_COOL || prev == SGM4154X_JEITA_VERY_COOL ||
+	      prev == SGM4154X_JEITA_COLD) &&
+	     temp_deci_c < SGM4154X_TEMP_COOL_EXIT_DC))
+		return SGM4154X_JEITA_COOL;
+
+	return SGM4154X_JEITA_NORMAL;
+}
+
+static int sgm4154x_get_health(enum sgm4154x_jeita_zone zone,
+			       const struct sgm4154x_state *state)
+{
+	u8 chg_fault = state->chrg_fault & SGM4154X_CHRG_FAULT_CHRG_MASK;
+
+	if (state->chrg_fault & SGM4154X_CHRG_FAULT_BAT_OVP)
+		return POWER_SUPPLY_HEALTH_OVERVOLTAGE;
+
+	switch (chg_fault) {
+	case SGM4154X_CHRG_FAULT_TIMER:
+		return POWER_SUPPLY_HEALTH_SAFETY_TIMER_EXPIRE;
+	case SGM4154X_CHRG_FAULT_THERMAL:
+		return POWER_SUPPLY_HEALTH_OVERHEAT;
+	case SGM4154X_CHRG_FAULT_INPUT:
+		return POWER_SUPPLY_HEALTH_OVERVOLTAGE;
+	default:
+		break;
+	}
+
+	switch (zone) {
+	case SGM4154X_JEITA_HOT:
+		return POWER_SUPPLY_HEALTH_OVERHEAT;
+	case SGM4154X_JEITA_WARM:
+		return POWER_SUPPLY_HEALTH_WARM;
+	case SGM4154X_JEITA_COLD:
+		return POWER_SUPPLY_HEALTH_COLD;
+	case SGM4154X_JEITA_VERY_COOL:
+	case SGM4154X_JEITA_COOL:
+		return POWER_SUPPLY_HEALTH_COOL;
+	case SGM4154X_JEITA_NORMAL:
+	case SGM4154X_JEITA_UNKNOWN:
+	default:
+		return POWER_SUPPLY_HEALTH_GOOD;
+	}
+}
+
+static int sgm4154x_bc12_ilim(struct sgm4154x_device *sgm, u8 chrg_type)
+{
+	switch (chrg_type) {
+	case SGM4154X_USB_SDP:
+		return SGM4154X_DEFAULT_INPUT_CUR;
+	case SGM4154X_USB_CDP:
+		return 1500000;
+	case SGM4154X_USB_DCP:
+	case SGM4154X_NON_STANDARD:
+		return min(sgm->init_data.ilim, 2000000);
+	default:
+		return min(sgm->init_data.ilim, SGM4154X_RP_DEF_FALLBACK_UA);
+	}
+}
+
 static int sgm4154x_set_vac_ovp(struct sgm4154x_device *sgm)
 {
 	int reg_val;
@@ -602,27 +836,55 @@ static int sgm4154x_charger_set_property(struct power_supply *psy,
 	switch (prop) {
 	case POWER_SUPPLY_PROP_ONLINE:
 		if (val->intval) {
+			sgm->user_chg_disable = false;
+			if (sgm->jeita_zone == SGM4154X_JEITA_COLD ||
+			    sgm->jeita_zone == SGM4154X_JEITA_HOT) {
+				sgm4154x_set_watchdog_timer(sgm, SGM4154X_WDT_TIMER_DISABLE);
+				sgm4154x_disable_charger(sgm);
+				ret = -EPERM;
+				break;
+			}
 			ret = sgm4154x_enable_charger(sgm);
-			sgm4154x_set_watchdog_timer(sgm, SGM4154X_WDT_TIMER_40S);
+			if (!sgm->watchdog_enable)
+				sgm4154x_set_watchdog_timer(sgm, SGM4154X_WDT_TIMER_40S);
 		} else {
+			sgm->user_chg_disable = true;
 			sgm4154x_set_watchdog_timer(sgm, SGM4154X_WDT_TIMER_DISABLE);
 			ret = sgm4154x_disable_charger(sgm);
 		}
 		break;
 
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
-		ret = sgm4154x_set_input_curr_lim(sgm, val->intval);
+		if (val->intval < SGM4154X_IINDPM_I_MIN_UA)
+			return -EINVAL;
+		sgm->user_ilim = min(val->intval, sgm->init_data.ilim);
+		ret = sgm4154x_set_input_curr_lim(sgm,
+						  min(sgm->user_ilim,
+						      sgm->active_ilim_cap));
 		break;
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
-		ret = sgm4154x_set_ichrg_curr(sgm, val->intval);
+		if (val->intval < 0)
+			return -EINVAL;
+		sgm->user_ichg = min(val->intval, sgm->init_data.max_ichg);
+		ret = sgm4154x_set_ichrg_curr(sgm,
+					      min(sgm->user_ichg,
+						  sgm->active_ichg_cap));
 		break;
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
-		ret = sgm4154x_set_chrg_volt(sgm, val->intval);
+		if (val->intval < SGM4154X_VREG_V_MIN_UV)
+			return -EINVAL;
+		sgm->user_vreg = min(val->intval, sgm->init_data.max_vreg);
+		ret = sgm4154x_set_chrg_volt(sgm,
+					     min(sgm->user_vreg,
+						 sgm->active_vreg_cap));
 		break;
 
 	default:
 		return -EINVAL;
 	}
+
+	if (!sgm->suspended)
+		mod_delayed_work(sgm->sgm_monitor_wq, &sgm->policy_work, 0);
 
 	return ret;
 }
@@ -632,6 +894,7 @@ static int sgm4154x_charger_get_property(struct power_supply *psy,
 					 union power_supply_propval *val)
 {
 	struct sgm4154x_device *sgm = power_supply_get_drvdata(psy);
+	enum sgm4154x_jeita_zone zone;
 	struct sgm4154x_state state;
 	int ret;
 
@@ -642,6 +905,7 @@ static int sgm4154x_charger_get_property(struct power_supply *psy,
 			return ret;
 		}
 		sgm->state = state;
+		zone = sgm->jeita_zone;
 	}
 
 	switch (psp) {
@@ -654,6 +918,9 @@ static int sgm4154x_charger_get_property(struct power_supply *psy,
 			val->intval = POWER_SUPPLY_STATUS_FULL;
 		else
 			val->intval = POWER_SUPPLY_STATUS_CHARGING;
+		break;
+	case POWER_SUPPLY_PROP_HEALTH:
+		val->intval = sgm4154x_get_health(zone, &state);
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_TYPE:
 		switch (state.chrg_stat) {
@@ -698,7 +965,9 @@ static int sgm4154x_charger_get_property(struct power_supply *psy,
 			return -EINVAL;
 		break;
 	case POWER_SUPPLY_PROP_INPUT_VOLTAGE_LIMIT:
-		val->intval = sgm->init_data.vlim;
+		val->intval = sgm4154x_get_input_volt_lim(sgm);
+		if (val->intval < 0)
+			return val->intval;
 		break;
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
 		val->intval = sgm4154x_get_input_curr_lim(sgm);
@@ -712,15 +981,400 @@ static int sgm4154x_charger_get_property(struct power_supply *psy,
 	return ret;
 }
 
-static irqreturn_t sgm4154x_irq_handler_thread(int irq, void *private)
+static bool sgm4154x_is_bat_supplicant(struct sgm4154x_device *sgm,
+				      struct power_supply *psy)
 {
-	struct sgm4154x_device *sgm = private;
-	struct sgm4154x_state oldstate, state;
-	int ret;
+	size_t i;
+
+	if (!psy || !psy->desc || psy->desc->type != POWER_SUPPLY_TYPE_BATTERY)
+		return false;
+
+	if (psy == sgm->charger)
+		return false;
+
+	if (psy->num_supplies == 0 || !psy->supplied_from)
+		return true;
+
+	if (!sgm->charger || !sgm->charger->desc || !sgm->charger->desc->name)
+		return false;
+
+	for (i = 0; i < psy->num_supplies; i++) {
+		if (psy->supplied_from[i] &&
+		    !strcmp(psy->supplied_from[i], sgm->charger->desc->name))
+			return true;
+	}
+
+	return false;
+}
+
+static int sgm4154x_find_psy_cb(struct power_supply *psy, void *data)
+{
+	struct sgm4154x_device *sgm = data;
+
+	if (!psy->desc || !psy->desc->name)
+		return 0;
+
+	scoped_guard(spinlock_irqsave, &sgm->psy_name_lock) {
+		if (!sgm->tcpm_psy_name[0] &&
+		    strstarts(psy->desc->name, "tcpm-source-psy-")) {
+			strscpy(sgm->tcpm_psy_name, psy->desc->name,
+				sizeof(sgm->tcpm_psy_name));
+		} else if (!sgm->bat_psy_name[0] &&
+			   sgm4154x_is_bat_supplicant(sgm, psy)) {
+			strscpy(sgm->bat_psy_name, psy->desc->name,
+				sizeof(sgm->bat_psy_name));
+		}
+	}
+
+	return 0;
+}
+
+static int sgm4154x_psy_notifier(struct notifier_block *nb,
+				 unsigned long evt, void *data)
+{
+	struct sgm4154x_device *sgm =
+		container_of(nb, struct sgm4154x_device, psy_nb);
+	struct power_supply *psy = data;
+	bool kick = false;
+
+	if (evt != PSY_EVENT_PROP_CHANGED || !psy || !psy->desc ||
+	    !psy->desc->name)
+		return NOTIFY_OK;
+
+	if (strstarts(psy->desc->name, "tcpm-source-psy-")) {
+		scoped_guard(spinlock_irqsave, &sgm->psy_name_lock) {
+			strscpy(sgm->tcpm_psy_name, psy->desc->name,
+				sizeof(sgm->tcpm_psy_name));
+		}
+		kick = true;
+	} else if (sgm4154x_is_bat_supplicant(sgm, psy)) {
+		scoped_guard(spinlock_irqsave, &sgm->psy_name_lock) {
+			if (!sgm->bat_psy_name[0]) {
+				strscpy(sgm->bat_psy_name, psy->desc->name,
+					sizeof(sgm->bat_psy_name));
+				kick = true;
+			}
+		}
+	}
+
+	if (kick)
+		mod_delayed_work(sgm->sgm_monitor_wq, &sgm->policy_work, 0);
+
+	return NOTIFY_OK;
+}
+
+static void sgm4154x_unreg_psy_notifier(void *data)
+{
+	struct sgm4154x_device *sgm = data;
+
+	power_supply_unreg_notifier(&sgm->psy_nb);
+}
+
+static void sgm4154x_policy_work(struct work_struct *work)
+{
+	struct sgm4154x_device *sgm =
+		container_of(work, struct sgm4154x_device, policy_work.work);
+	char tcpm_name[sizeof(sgm->tcpm_psy_name)];
+	char bat_name[sizeof(sgm->bat_psy_name)];
+	struct power_supply *tcpm_psy, *bat_psy;
+	bool has_tcpm = false, tcpm_online = false;
+	int tcpm_uv = 0, tcpm_ua = 0;
+	bool bat_temp_valid = false, bat_present = true;
+	int bat_temp = 0;
+	struct sgm4154x_state state;
+	enum sgm4154x_jeita_zone old_zone, zone;
+	int src_uv, target_ilim, target_vindpm, target_ichg, target_vreg;
+	int cur_vindpm, safe_ichg, ret;
+	unsigned int poll_ms;
+	bool chg_allow, was_online;
+	u8 faults, old_faults;
+
+	scoped_guard(spinlock_irqsave, &sgm->psy_name_lock) {
+		strscpy(tcpm_name, sgm->tcpm_psy_name, sizeof(tcpm_name));
+		strscpy(bat_name, sgm->bat_psy_name, sizeof(bat_name));
+	}
+
+	if (!tcpm_name[0] || !bat_name[0]) {
+		power_supply_for_each_psy(sgm, sgm4154x_find_psy_cb);
+		scoped_guard(spinlock_irqsave, &sgm->psy_name_lock) {
+			strscpy(tcpm_name, sgm->tcpm_psy_name, sizeof(tcpm_name));
+			strscpy(bat_name, sgm->bat_psy_name, sizeof(bat_name));
+		}
+	}
+
+	if (tcpm_name[0]) {
+		tcpm_psy = power_supply_get_by_name(tcpm_name);
+		if (tcpm_psy) {
+			union power_supply_propval val;
+
+			has_tcpm = true;
+			if (!power_supply_get_property(tcpm_psy,
+						       POWER_SUPPLY_PROP_ONLINE,
+						       &val))
+				tcpm_online = !!val.intval;
+			if (!power_supply_get_property(tcpm_psy,
+						       POWER_SUPPLY_PROP_VOLTAGE_NOW,
+						       &val))
+				tcpm_uv = val.intval;
+			if (!power_supply_get_property(tcpm_psy,
+						       POWER_SUPPLY_PROP_CURRENT_MAX,
+						       &val))
+				tcpm_ua = val.intval;
+			power_supply_put(tcpm_psy);
+		} else {
+			scoped_guard(spinlock_irqsave, &sgm->psy_name_lock)
+				sgm->tcpm_psy_name[0] = '\0';
+		}
+	}
+
+	if (bat_name[0]) {
+		bat_psy = power_supply_get_by_name(bat_name);
+		if (bat_psy) {
+			union power_supply_propval val;
+
+			if (!power_supply_get_property(bat_psy,
+						       POWER_SUPPLY_PROP_TEMP,
+						       &val)) {
+				bat_temp = val.intval;
+				bat_temp_valid = true;
+			}
+			if (!power_supply_get_property(bat_psy,
+						       POWER_SUPPLY_PROP_PRESENT,
+						       &val))
+				bat_present = !!val.intval;
+			power_supply_put(bat_psy);
+		} else {
+			scoped_guard(spinlock_irqsave, &sgm->psy_name_lock)
+				sgm->bat_psy_name[0] = '\0';
+		}
+	}
 
 	guard(mutex)(&sgm->lock);
 
-	oldstate = sgm->state;
+	if (sgm->suspended)
+		return;
+
+	ret = sgm4154x_get_state(sgm, &state);
+	if (ret) {
+		queue_delayed_work(sgm->sgm_monitor_wq, &sgm->policy_work,
+				   msecs_to_jiffies(5000));
+		return;
+	}
+	sgm->state = state;
+
+	safe_ichg = min(sgm->init_data.max_ichg, SGM4154X_5V_ICHG_MAX_UA);
+
+	if (sgm4154x_is_otg_enabled(sgm) ||
+	    state.chrg_type == SGM4154X_OTG_MODE) {
+		was_online = sgm->reported_online || sgm->reported_vbus_gd ||
+			     sgm->last_src_uv != 0;
+		sgm4154x_set_input_volt_lim(sgm, sgm->init_data.vlim);
+		sgm4154x_set_input_curr_lim(sgm, SGM4154X_DEFAULT_INPUT_CUR);
+		sgm->active_ilim_cap = SGM4154X_DEFAULT_INPUT_CUR;
+		sgm->active_ichg_cap = safe_ichg;
+		sgm->active_vreg_cap = sgm->init_data.max_vreg;
+		if (sgm->watchdog_enable)
+			sgm4154x_set_watchdog_timer(sgm,
+						    SGM4154X_WDT_TIMER_DISABLE);
+		sgm->jeita_zone = SGM4154X_JEITA_UNKNOWN;
+		sgm->last_src_uv = 0;
+		sgm->last_ilim = 0;
+		sgm->last_ichg = 0;
+		sgm->reported_online = false;
+		sgm->reported_vbus_gd = false;
+		sgm->reported_chrg_stat = 0;
+		sgm->reported_faults = 0;
+		sgm->settle_retries = 0;
+		if (was_online)
+			power_supply_changed(sgm->charger);
+		return;
+	}
+
+	if (!state.vbus_gd && !tcpm_online) {
+		was_online = sgm->reported_online || sgm->reported_vbus_gd ||
+			     sgm->last_src_uv != 0;
+		sgm4154x_set_ichrg_curr(sgm, safe_ichg);
+		sgm4154x_set_input_curr_lim(sgm, SGM4154X_DEFAULT_INPUT_CUR);
+		sgm4154x_set_input_volt_lim(sgm, sgm->init_data.vlim);
+		sgm4154x_set_chrg_volt(sgm, sgm->init_data.max_vreg);
+		sgm->active_ilim_cap = SGM4154X_DEFAULT_INPUT_CUR;
+		sgm->active_ichg_cap = safe_ichg;
+		sgm->active_vreg_cap = sgm->init_data.max_vreg;
+		sgm->jeita_zone = SGM4154X_JEITA_UNKNOWN;
+		sgm->last_src_uv = 0;
+		sgm->last_ilim = 0;
+		sgm->last_ichg = 0;
+		sgm->reported_online = false;
+		sgm->reported_vbus_gd = false;
+		sgm->reported_chrg_stat = 0;
+		sgm->reported_faults = 0;
+		sgm->settle_retries = 0;
+		if (sgm->watchdog_enable)
+			sgm4154x_set_watchdog_timer(sgm,
+						    SGM4154X_WDT_TIMER_DISABLE);
+		if (was_online)
+			power_supply_changed(sgm->charger);
+		return;
+	}
+
+	if (has_tcpm && tcpm_online) {
+		src_uv = tcpm_uv > 0 ? tcpm_uv : 5000000;
+		if (tcpm_ua > 0)
+			target_ilim = tcpm_ua;
+		else
+			target_ilim = sgm4154x_bc12_ilim(sgm, state.chrg_type);
+	} else {
+		src_uv = 5000000;
+		if (has_tcpm)
+			target_ilim = SGM4154X_DEFAULT_INPUT_CUR;
+		else
+			target_ilim = sgm4154x_bc12_ilim(sgm, state.chrg_type);
+	}
+	target_ilim = clamp(target_ilim, SGM4154X_IINDPM_I_MIN_UA,
+			    sgm->init_data.ilim);
+
+	if (src_uv >= SGM4154X_HV_VBUS_THRESH_UV) {
+		target_vindpm = clamp(src_uv - SGM4154X_HV_VINDPM_DROP_UV,
+				      sgm->init_data.vlim,
+				      SGM4154X_VINDPM_V_MAX_UV);
+		target_ichg = sgm->init_data.max_ichg;
+	} else {
+		target_vindpm = sgm->init_data.vlim;
+		target_ichg = safe_ichg;
+	}
+
+	target_vreg = sgm->init_data.max_vreg;
+	old_zone = sgm->jeita_zone;
+	zone = bat_temp_valid ?
+	       sgm4154x_eval_jeita_zone(old_zone, bat_temp) :
+	       SGM4154X_JEITA_UNKNOWN;
+	sgm->jeita_zone = zone;
+
+	chg_allow = bat_present && !sgm->user_chg_disable;
+
+	switch (zone) {
+	case SGM4154X_JEITA_COLD:
+	case SGM4154X_JEITA_HOT:
+		chg_allow = false;
+		target_ichg = 0;
+		target_vreg = min(target_vreg, SGM4154X_JEITA_DERATE_VREG_UV);
+		break;
+	case SGM4154X_JEITA_VERY_COOL:
+		target_ichg = min(target_ichg, SGM4154X_JEITA_VCOOL_ICHG_UA);
+		target_vreg = min(target_vreg, SGM4154X_JEITA_DERATE_VREG_UV);
+		break;
+	case SGM4154X_JEITA_COOL:
+		target_ichg = min(target_ichg, SGM4154X_JEITA_COOL_ICHG_UA);
+		break;
+	case SGM4154X_JEITA_WARM:
+		target_ichg = min(target_ichg, SGM4154X_JEITA_WARM_ICHG_UA);
+		target_vreg = min(target_vreg, SGM4154X_JEITA_DERATE_VREG_UV);
+		break;
+	case SGM4154X_JEITA_NORMAL:
+		break;
+	case SGM4154X_JEITA_UNKNOWN:
+	default:
+		target_ichg = min(target_ichg, SGM4154X_UNKNOWN_TEMP_ICHG_UA);
+		if (src_uv >= SGM4154X_HV_VBUS_THRESH_UV)
+			target_ilim = min(target_ilim,
+					  SGM4154X_UNKNOWN_TEMP_HV_ILIM_UA);
+		break;
+	}
+
+	sgm->active_ilim_cap = target_ilim;
+	sgm->active_ichg_cap = target_ichg;
+	sgm->active_vreg_cap = target_vreg;
+
+	if (sgm->user_ilim > 0)
+		target_ilim = min(target_ilim, sgm->user_ilim);
+	if (sgm->user_ichg > 0)
+		target_ichg = min(target_ichg, sgm->user_ichg);
+	if (sgm->user_vreg > 0)
+		target_vreg = min(target_vreg, sgm->user_vreg);
+
+	cur_vindpm = sgm4154x_get_input_volt_lim_locked(sgm);
+	if (cur_vindpm > 0 && target_vindpm < cur_vindpm) {
+		sgm4154x_set_ichrg_curr(sgm, target_ichg);
+		sgm4154x_set_input_curr_lim(sgm, target_ilim);
+		sgm4154x_set_input_volt_lim(sgm, target_vindpm);
+		sgm4154x_set_chrg_volt(sgm, target_vreg);
+	} else {
+		sgm4154x_set_chrg_volt(sgm, target_vreg);
+		sgm4154x_set_input_volt_lim(sgm, target_vindpm);
+		sgm4154x_set_input_curr_lim(sgm, target_ilim);
+		sgm4154x_set_ichrg_curr(sgm, target_ichg);
+	}
+
+	if (chg_allow) {
+		sgm4154x_enable_charger(sgm);
+		if (!sgm->watchdog_enable)
+			sgm4154x_set_watchdog_timer(sgm, SGM4154X_WDT_TIMER_40S);
+		else
+			sgm4154x_watchdog_timer_reset(sgm);
+	} else {
+		sgm4154x_disable_charger(sgm);
+		if (sgm->watchdog_enable)
+			sgm4154x_set_watchdog_timer(sgm,
+						    SGM4154X_WDT_TIMER_DISABLE);
+	}
+
+	faults = state.chrg_fault & SGM4154X_CHRG_FAULT_MASK;
+	old_faults = sgm->reported_faults;
+	if (faults && faults != old_faults)
+		dev_warn(sgm->dev,
+			 "charger fault 0x%02x (wdt=%d chg=%lu bat_ovp=%d)\n",
+			 faults,
+			 !!(faults & SGM4154X_CHRG_FAULT_WDT),
+			 FIELD_GET(SGM4154X_CHRG_FAULT_CHRG_MASK, faults),
+			 !!(faults & SGM4154X_CHRG_FAULT_BAT_OVP));
+
+	if (zone != old_zone || src_uv != sgm->last_src_uv ||
+	    target_ilim != sgm->last_ilim || target_ichg != sgm->last_ichg)
+		dev_info(sgm->dev,
+			 "policy: vbus=%dmV ilim=%dmA ichg=%dmA vreg=%dmV vindpm=%dmV jeita=%s temp=%d.%dC chg=%d\n",
+			 src_uv / 1000, target_ilim / 1000, target_ichg / 1000,
+			 target_vreg / 1000, target_vindpm / 1000,
+			 sgm4154x_jeita_zone_name(zone),
+			 bat_temp_valid ? bat_temp / 10 : 0,
+			 bat_temp_valid ? abs(bat_temp % 10) : 0,
+			 chg_allow);
+
+	if (zone != old_zone || faults != old_faults ||
+	    src_uv != sgm->last_src_uv ||
+	    state.online != sgm->reported_online ||
+	    state.vbus_gd != sgm->reported_vbus_gd ||
+	    state.chrg_stat != sgm->reported_chrg_stat)
+		power_supply_changed(sgm->charger);
+
+	sgm->last_src_uv = src_uv;
+	sgm->last_ilim = target_ilim;
+	sgm->last_ichg = target_ichg;
+	sgm->reported_online = state.online;
+	sgm->reported_vbus_gd = state.vbus_gd;
+	sgm->reported_chrg_stat = state.chrg_stat;
+	sgm->reported_faults = faults;
+
+	if (tcpm_online && !state.online &&
+	    sgm->settle_retries < SGM4154X_SETTLE_MAX_RETRIES) {
+		sgm->settle_retries++;
+		poll_ms = SGM4154X_SETTLE_POLL_MS;
+	} else {
+		if (state.online)
+			sgm->settle_retries = 0;
+		poll_ms = SGM4154X_POLL_INTERVAL_MS;
+	}
+
+	queue_delayed_work(sgm->sgm_monitor_wq, &sgm->policy_work,
+			   msecs_to_jiffies(poll_ms));
+}
+
+static irqreturn_t sgm4154x_irq_handler_thread(int irq, void *private)
+{
+	struct sgm4154x_device *sgm = private;
+	struct sgm4154x_state state;
+	int ret;
+
+	guard(mutex)(&sgm->lock);
 
 	ret = sgm4154x_get_state(sgm, &state);
 	if (ret) {
@@ -730,18 +1384,8 @@ static irqreturn_t sgm4154x_irq_handler_thread(int irq, void *private)
 
 	sgm->state = state;
 
-	if (state.vbus_gd && !oldstate.vbus_gd) {
-		if (sgm->init_data.ilim >= SGM4154X_DEFAULT_INPUT_CUR) {
-			ret = sgm4154x_set_input_curr_lim(sgm, sgm->init_data.ilim);
-			if (ret) {
-				dev_err(sgm->dev, "set input current error!\n");
-				/*
-				 * Reading IRQ clears interrupt, so return handled
-				 * even if error.
-				 */
-			}
-		}
-	}
+	if (!sgm->suspended)
+		mod_delayed_work(sgm->sgm_monitor_wq, &sgm->policy_work, 0);
 
 	power_supply_changed(sgm->charger);
 
@@ -752,6 +1396,7 @@ static int sgm4154x_hw_init(struct power_supply *psy)
 {
 	struct sgm4154x_device *sgm = power_supply_get_drvdata(psy);
 	struct power_supply_battery_info *bat_info;
+	int boot_ilim, boot_ichg;
 	int ret;
 	u32 val;
 
@@ -801,6 +1446,13 @@ static int sgm4154x_hw_init(struct power_supply *psy)
 		sgm->init_data.ilim = clamp(val, SGM4154X_IINDPM_I_MIN_UA,
 					    SGM4154X_IINDPM_I_MAX_UA);
 
+	boot_ilim = min(sgm->init_data.ilim, SGM4154X_DEFAULT_INPUT_CUR);
+	boot_ichg = min(sgm->init_data.max_ichg, SGM4154X_UNKNOWN_TEMP_ICHG_UA);
+	sgm->active_ilim_cap = boot_ilim;
+	sgm->active_ichg_cap = boot_ichg;
+	sgm->active_vreg_cap = sgm->init_data.max_vreg;
+	sgm->jeita_zone = SGM4154X_JEITA_UNKNOWN;
+
 	ret = sgm4154x_set_watchdog_timer(sgm, SGM4154X_WDT_TIMER_DISABLE);
 	if (ret)
 		return ret;
@@ -817,7 +1469,7 @@ static int sgm4154x_hw_init(struct power_supply *psy)
 	if (ret)
 		return ret;
 
-	ret = sgm4154x_set_ichrg_curr(sgm, sgm->init_data.max_ichg);
+	ret = sgm4154x_set_ichrg_curr(sgm, boot_ichg);
 	if (ret)
 		return ret;
 
@@ -825,7 +1477,7 @@ static int sgm4154x_hw_init(struct power_supply *psy)
 	if (ret)
 		return ret;
 
-	ret = sgm4154x_set_input_curr_lim(sgm, sgm->init_data.ilim);
+	ret = sgm4154x_set_input_curr_lim(sgm, boot_ilim);
 	if (ret)
 		return ret;
 
@@ -867,6 +1519,7 @@ static enum power_supply_property sgm4154x_power_supply_props[] = {
 	POWER_SUPPLY_PROP_MANUFACTURER,
 	POWER_SUPPLY_PROP_MODEL_NAME,
 	POWER_SUPPLY_PROP_STATUS,
+	POWER_SUPPLY_PROP_HEALTH,
 	POWER_SUPPLY_PROP_ONLINE,
 	POWER_SUPPLY_PROP_INPUT_VOLTAGE_LIMIT,
 	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
@@ -966,6 +1619,11 @@ static void sgm_charger_work(struct work_struct *work)
 			     struct sgm4154x_device,
 			     sgm_delay_work.work);
 
+	guard(mutex)(&sgm->lock);
+
+	if (sgm->suspended || !sgm->watchdog_enable)
+		return;
+
 	sgm4154x_watchdog_timer_reset(sgm);
 	if (sgm->watchdog_enable)
 		queue_delayed_work(sgm->sgm_monitor_wq,
@@ -1001,6 +1659,8 @@ static int sgm4154x_probe(struct i2c_client *client)
 
 	i2c_set_clientdata(client, sgm);
 
+	spin_lock_init(&sgm->psy_name_lock);
+
 	ret = devm_mutex_init(dev, &sgm->lock);
 	if (ret)
 		return ret;
@@ -1031,6 +1691,21 @@ static int sgm4154x_probe(struct i2c_client *client)
 		return dev_err_probe(dev, PTR_ERR(sgm->charger),
 				     "Failed to register power supply\n");
 
+	ret = devm_delayed_work_autocancel(dev, &sgm->policy_work,
+					   sgm4154x_policy_work);
+	if (ret)
+		return dev_err_probe(dev, ret, "Unable to register policy work\n");
+
+	sgm->psy_nb.notifier_call = sgm4154x_psy_notifier;
+	sgm->psy_nb.priority = 1;
+	ret = power_supply_reg_notifier(&sgm->psy_nb);
+	if (ret)
+		return dev_err_probe(dev, ret, "Failed to register psy notifier\n");
+
+	ret = devm_add_action_or_reset(dev, sgm4154x_unreg_psy_notifier, sgm);
+	if (ret)
+		return ret;
+
 	if (client->irq) {
 		ret = devm_request_threaded_irq(dev, client->irq, NULL,
 						sgm4154x_irq_handler_thread,
@@ -1054,6 +1729,9 @@ static int sgm4154x_probe(struct i2c_client *client)
 				     "Unable to register VBUS regulator\n");
 	}
 
+	mod_delayed_work(sgm->sgm_monitor_wq, &sgm->policy_work,
+			 msecs_to_jiffies(100));
+
 	return 0;
 }
 
@@ -1061,21 +1739,57 @@ static int __maybe_unused sgm4154x_suspend(struct device *dev)
 {
 	struct i2c_client *client = to_i2c_client(dev);
 	struct sgm4154x_device *sgm = i2c_get_clientdata(client);
-	bool watchdog = sgm->watchdog_enable;
+	struct sgm4154x_state state;
+	int cur_vindpm, cur_ichg, cur_iindpm;
 	int ret;
 
+	scoped_guard(mutex, &sgm->lock)
+		sgm->suspended = true;
+
+	cancel_delayed_work_sync(&sgm->policy_work);
+	cancel_delayed_work_sync(&sgm->sgm_delay_work);
+
+	guard(mutex)(&sgm->lock);
+
 	/*
-	 * Disable watchdog during suspend and stop delayed work. When
-	 * delayed work is restarted after resume watchdog will be
-	 * re-enabled if it was previously enabled. Retain the current
-	 * state of the watchdog timer though, so it can be re-enabled
-	 * if necessary by the work queue once resume is triggered.
+	 * Disable the hardware watchdog before entering suspend so it cannot
+	 * expire while the AP is asleep, and derate unattended charging.
 	 */
 	ret = sgm4154x_set_watchdog_timer(sgm, SGM4154X_WDT_TIMER_DISABLE);
-	if (ret)
+	if (ret == -EIO)
+		ret = sgm4154x_set_watchdog_timer(sgm,
+						  SGM4154X_WDT_TIMER_DISABLE);
+	if (ret) {
+		sgm->suspended = false;
+		mod_delayed_work(sgm->sgm_monitor_wq, &sgm->policy_work, 0);
 		return ret;
-	cancel_delayed_work_sync(&sgm->sgm_delay_work);
-	sgm->watchdog_enable = watchdog;
+	}
+
+	ret = sgm4154x_get_state(sgm, &state);
+	if (!ret && state.vbus_gd && !sgm4154x_is_otg_enabled(sgm) &&
+	    state.chrg_type != SGM4154X_OTG_MODE) {
+		if (sgm->jeita_zone == SGM4154X_JEITA_COLD ||
+		    sgm->jeita_zone == SGM4154X_JEITA_HOT ||
+		    sgm->user_chg_disable) {
+			sgm4154x_disable_charger(sgm);
+		} else {
+			cur_vindpm = sgm4154x_get_input_volt_lim_locked(sgm);
+			cur_ichg = sgm4154x_get_ichrg_curr(sgm);
+			cur_iindpm = sgm4154x_get_input_curr_lim(sgm);
+			if (cur_ichg > SGM4154X_SUSPEND_ICHG_MAX_UA)
+				sgm4154x_set_ichrg_curr(sgm,
+							SGM4154X_SUSPEND_ICHG_MAX_UA);
+			if (cur_vindpm >= 5900000) {
+				if (cur_iindpm > SGM4154X_SUSPEND_HV_IINDPM_UA)
+					sgm4154x_set_input_curr_lim(sgm,
+								    SGM4154X_SUSPEND_HV_IINDPM_UA);
+			} else if (cur_iindpm > SGM4154X_SUSPEND_LV_IINDPM_UA) {
+				sgm4154x_set_input_curr_lim(sgm,
+							    SGM4154X_SUSPEND_LV_IINDPM_UA);
+			}
+		}
+	}
+
 	return 0;
 }
 
@@ -1083,16 +1797,12 @@ static int __maybe_unused sgm4154x_resume(struct device *dev)
 {
 	struct i2c_client *client = to_i2c_client(dev);
 	struct sgm4154x_device *sgm = i2c_get_clientdata(client);
-	int ret;
 
-	if (sgm->watchdog_enable) {
-		ret = sgm4154x_set_watchdog_timer(sgm, SGM4154X_WDT_TIMER_40S);
-		if (ret)
-			return ret;
-	}
+	scoped_guard(mutex, &sgm->lock)
+		sgm->suspended = false;
 
-	queue_delayed_work(sgm->sgm_monitor_wq,
-			   &sgm->sgm_delay_work, 0);
+	mod_delayed_work(sgm->sgm_monitor_wq, &sgm->policy_work, 0);
+
 	return 0;
 }
 
