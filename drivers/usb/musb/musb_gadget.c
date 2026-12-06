@@ -1677,6 +1677,10 @@ static void musb_pullup(struct musb *musb, int is_on)
 {
 	u8 power;
 
+	if (musb_dma_sprd(musb) && musb->port_mode == MUSB_OTG && is_on &&
+	    (!musb->is_active || is_host_active(musb)))
+		return;
+
 	power = musb_readb(musb->mregs, MUSB_POWER);
 	if (is_on)
 		power |= MUSB_POWER_SOFTCONN;
@@ -1920,6 +1924,11 @@ static int musb_gadget_start(struct usb_gadget *g,
 	musb->softconnect = 0;
 	musb->gadget_driver = driver;
 
+	if (musb_dma_sprd(musb) && musb->port_mode == MUSB_OTG) {
+		pm_runtime_put_autosuspend(musb->controller);
+		return 0;
+	}
+
 	spin_lock_irqsave(&musb->lock, flags);
 	musb->is_active = 1;
 
@@ -1960,6 +1969,18 @@ static int musb_gadget_stop(struct usb_gadget *g)
 	unsigned long	flags;
 
 	pm_runtime_get_sync(musb->controller);
+
+	if (musb_dma_sprd(musb) && musb->port_mode == MUSB_OTG) {
+		spin_lock_irqsave(&musb->lock, flags);
+		if (musb->is_active && !is_host_active(musb))
+			musb_pullup(musb, 0);
+		musb->softconnect = 0;
+		musb->gadget_driver = NULL;
+		spin_unlock_irqrestore(&musb->lock, flags);
+		usb_gadget_set_state(g, USB_STATE_NOTATTACHED);
+		pm_runtime_put_autosuspend(musb->controller);
+		return 0;
+	}
 
 	/*
 	 * REVISIT always use otg_set_peripheral() here too;
