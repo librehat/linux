@@ -296,13 +296,22 @@
 };
 
 /* MicroSD Card */
+&vddsdcore {
+	regulator-min-microvolt = <3000000>;
+	regulator-max-microvolt = <3000000>;
+};
+
+&vddsdio {
+	regulator-min-microvolt = <1800000>;
+	regulator-max-microvolt = <3000000>;
+};
+
 &sdio0 {
 	status = "okay";
 	vmmc-supply = <&vddsdcore>;
 	vqmmc-supply = <&vddsdio>;
-	cd-gpios = <&eic_sync 19 GPIO_ACTIVE_LOW>;
+	cd-gpios = <&eic_sync 19 GPIO_ACTIVE_HIGH>;
 	bus-width = <4>;
-	voltage-ranges = <3000 3000>;
 	sprd,phy-delay-sd-uhs-sdr104 = <0x7f 0x73 0x72 0x72>;
 	sprd,phy-delay-sd-uhs-sdr50 = <0x6e 0x7f 0x01 0x01>;
 	sprd,phy-delay-sd-highspeed = <0x7f 0x53 0xc4 0xc4>;
