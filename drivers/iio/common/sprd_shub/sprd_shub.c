@@ -8,7 +8,9 @@
 #include <linux/iio/buffer.h>
 #include <linux/iio/common/sprd_shub.h>
 #include <linux/platform_device.h>
+#include <linux/property.h>
 #include <linux/rpmsg.h>
+#include <linux/string.h>
 #include <linux/unaligned.h>
 
 #define SHUB_MSG_MAGIC_CHAR		'~'
@@ -99,6 +101,7 @@ struct sprd_shub {
 	struct delayed_work init_work;
 	spinlock_t lock;
 	struct idr sensors;
+	struct iio_mount_matrix mount_matrix;
 };
 
 struct sprd_shub_sensor {
@@ -192,6 +195,11 @@ static void shub_handle_sensor_info(struct sprd_shub *shub)
 	struct shub_sensor_info *info = (void *)shub->rx_data;
 	u8 sensor_id = le32_to_cpu(info->handle);
 
+	dev_info(shub->dev, "detected sensor %u: %.*s (%.*s)\n", sensor_id,
+		 (int)strnlen(info->model, sizeof(info->model)), info->model,
+		 (int)strnlen(info->manufacturer, sizeof(info->manufacturer)),
+		 info->manufacturer);
+
 	shub_add_sensor(shub, sensor_id);
 }
 
@@ -236,6 +244,8 @@ static void shub_handle_msg(struct sprd_shub *shub)
 		break;
 
 	case SHUB_CMD_GET_FWVERSION:
+		dev_info(shub->dev, "sensor hub firmware ready (len=%u)\n",
+			 be16_to_cpu(shub->rx_hdr.length));
 		/* Give the hub some time to initialize */
 		schedule_delayed_work(&shub->init_work, 2 * HZ);
 		break;
@@ -430,7 +440,9 @@ const struct iio_mount_matrix *
 sprd_shub_get_mount_matrix(const struct iio_dev *iio_dev,
 			   const struct iio_chan_spec *chan)
 {
-	return &shub_default_mount_matrix;
+	struct sprd_shub_sensor_priv *priv = iio_priv(iio_dev);
+
+	return &priv->sensor->shub->mount_matrix;
 }
 EXPORT_SYMBOL_GPL(sprd_shub_get_mount_matrix);
 
@@ -612,6 +624,14 @@ static int shub_rpmsg_probe(struct rpmsg_device *rpdev)
 	shub->dev = &rpdev->dev;
 	dev_set_drvdata(&rpdev->dev, shub);
 
+	if (device_property_present(shub->dev, "mount-matrix")) {
+		ret = iio_read_mount_matrix(shub->dev, &shub->mount_matrix);
+		if (ret)
+			return ret;
+	} else {
+		shub->mount_matrix = shub_default_mount_matrix;
+	}
+
 	spin_lock_init(&shub->lock);
 	idr_init(&shub->sensors);
 	INIT_DELAYED_WORK(&shub->init_work, shub_initialize);
@@ -647,11 +667,13 @@ static void shub_rpmsg_remove(struct rpmsg_device *rpdev)
 	struct sprd_shub_sensor *sensor;
 	int sensor_id;
 
+	cancel_delayed_work_sync(&shub->init_work);
 	rpmsg_destroy_ept(shub->ept);
 
 	idr_for_each_entry(&shub->sensors, sensor, sensor_id) {
 		cancel_work_sync(&sensor->reg_work);
-		platform_device_unregister(sensor->pdev);
+		if (!IS_ERR_OR_NULL(sensor->pdev))
+			platform_device_unregister(sensor->pdev);
 		kfree(sensor);
 	}
 	idr_destroy(&shub->sensors);
