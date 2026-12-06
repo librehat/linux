@@ -311,6 +311,7 @@ struct sc27xx_pd {
 	u32 rc_cal;
 	u32 delta_cal;
 	u32 ref_cal;
+	u32 try_cfg;
 	bool typec_online;
 };
 
@@ -356,6 +357,7 @@ static int sc27xx_pd_start_drp_toggling(struct tcpc_dev *tcpc,
 {
 	struct sc27xx_pd *pd = tcpc_to_sc27xx_pd(tcpc);
 	enum sc27xx_typec_mode mode;
+	u32 rp_level;
 	int ret;
 
 	mutex_lock(&pd->lock);
@@ -372,8 +374,29 @@ static int sc27xx_pd_start_drp_toggling(struct tcpc_dev *tcpc,
 		break;
 	}
 
+	switch (cc) {
+	case TYPEC_CC_RP_1_5:
+		rp_level = 2;
+		break;
+	case TYPEC_CC_RP_3_0:
+		rp_level = 3;
+		break;
+	default:
+		rp_level = 1;
+		break;
+	}
+
 	ret = regmap_update_bits(pd->regmap, pd->typec_base + SC27XX_TYPEC_MODE,
-				 SC27XX_TYPEC_MODE_MASK, mode);
+				 SC27XX_TYPEC_MODE_MASK | SC27XX_TYPEC_RP_LEVEL_MASK,
+				 mode | SC27XX_TYPEC_RP_LEVEL(rp_level));
+	if (ret < 0)
+		goto out;
+
+	ret = regmap_update_bits(pd->regmap, pd->typec_base + SC27XX_TYPEC_EN,
+				 SC27XX_TYPEC_TRY_SINK_EN | SC27XX_TYPEC_TRY_SRC_EN,
+				 port_type == TYPEC_PORT_DRP ? pd->try_cfg : 0);
+	if (ret < 0)
+		goto out;
 
 	/* make sure already connected cables are detected */
 	if (!pd->detect_pending) {
@@ -381,6 +404,7 @@ static int sc27xx_pd_start_drp_toggling(struct tcpc_dev *tcpc,
 		schedule_work(&pd->typec_detect_work);
 	}
 
+out:
 	mutex_unlock(&pd->lock);
 
 	return ret;
@@ -400,15 +424,15 @@ static int sc27xx_pd_set_cc(struct tcpc_dev *tcpc, enum typec_cc_status cc)
 		rp_level = 1;
 		break;
 	case TYPEC_CC_RP_DEF:
-		cfg = SC27XX_TYPEC_TRY_SRC_EN;
+		cfg = pd->try_cfg;
 		rp_level = 1;
 		break;
 	case TYPEC_CC_RP_1_5:
-		cfg = SC27XX_TYPEC_TRY_SRC_EN;
+		cfg = pd->try_cfg;
 		rp_level = 2;
 		break;
 	case TYPEC_CC_RP_3_0:
-		cfg = SC27XX_TYPEC_TRY_SRC_EN;
+		cfg = pd->try_cfg;
 		rp_level = 3;
 		break;
 	default:
@@ -1557,6 +1581,7 @@ static int sc27xx_pd_probe(struct platform_device *pdev)
 {
 	struct sc27xx_pd *pd;
 	const struct sc27xx_pd_variant_data *pdata;
+	const char *try_role;
 	int pd_irq, typec_irq, ret;
 
 	pdata = of_device_get_match_data(&pdev->dev);
@@ -1609,6 +1634,15 @@ static int sc27xx_pd_probe(struct platform_device *pdev)
 	pd->vbus_present = false;
 	pd->constructed = false;
 	pd->tcpc.fwnode = device_get_named_child_node(&pdev->dev, "connector");
+	if (pd->tcpc.fwnode &&
+	    !fwnode_property_read_string(pd->tcpc.fwnode, "try-power-role",
+					 &try_role)) {
+		ret = typec_find_power_role(try_role);
+		if (ret == TYPEC_SINK)
+			pd->try_cfg = SC27XX_TYPEC_TRY_SINK_EN;
+		else if (ret == TYPEC_SOURCE)
+			pd->try_cfg = SC27XX_TYPEC_TRY_SRC_EN;
+	}
 
 	ret = sc27xx_pd_cal(pd);
 	if (ret) {
