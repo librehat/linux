@@ -24,6 +24,7 @@ struct sipc_queued_message {
 
 enum {
 	SIPC_OPEN,
+	SIPC_LOCAL_OPEN,
 	SIPC_REMOTE_OPEN,
 	SIPC_FORCE_CLOSE,
 };

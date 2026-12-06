@@ -20,5 +20,6 @@ struct sprd_sipc_subdev {
 int devm_sprd_rproc_add_sipc_subdev(struct rproc *rproc,
 				    struct device_node *np,
 				    struct sprd_sipc_subdev *subdev);
+void sprd_rproc_sipc_open_channels(struct sprd_sipc_subdev *subdev);
 
 #endif

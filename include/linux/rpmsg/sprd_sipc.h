@@ -16,6 +16,7 @@ struct sprd_sipc;
 
 struct sprd_sipc *sprd_sipc_register(struct device *parent, struct device_node *node);
 void sprd_sipc_unregister(struct sprd_sipc *sipc);
+void sprd_sipc_open_channels(struct sprd_sipc *sipc);
 
 #else
 
@@ -26,6 +27,10 @@ sprd_sipc_register(struct device *parent, struct device_node *node)
 }
 
 static inline void sprd_sipc_unregister(struct sprd_sipc *sipc)
+{
+}
+
+static inline void sprd_sipc_open_channels(struct sprd_sipc *sipc)
 {
 }
 
