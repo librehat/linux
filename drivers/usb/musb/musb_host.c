@@ -169,7 +169,7 @@ static inline void musb_h_tx_dma_start(struct musb_hw_ep *ep)
 	/* NOTE: no locks here; caller should lock and select EP */
 	txcsr = musb_readw(ep->regs, MUSB_TXCSR);
 	txcsr |= MUSB_TXCSR_DMAENAB | MUSB_TXCSR_H_WZC_BITS;
-	if (is_cppi_enabled(ep->musb) || musb_dma_sprd(ep->musb))
+	if (is_cppi_enabled(ep->musb))
 		txcsr |= MUSB_TXCSR_DMAMODE;
 	musb_writew(ep->regs, MUSB_TXCSR, txcsr);
 }
@@ -269,8 +269,7 @@ start:
 
 		if (!hw_ep->tx_channel)
 			musb_h_tx_start(hw_ep);
-		else if (is_cppi_enabled(musb) || tusb_dma_omap(musb) ||
-			 musb_dma_sprd(musb))
+		else if (is_cppi_enabled(musb) || tusb_dma_omap(musb))
 			musb_h_tx_dma_start(hw_ep);
 	}
 }
@@ -635,10 +634,29 @@ static bool musb_tx_dma_program(struct dma_controller *dma,
 	if (musb_dma_inventra(hw_ep->musb) || musb_dma_ux500(hw_ep->musb))
 		musb_tx_dma_set_mode_mentor(hw_ep, qh,
 					    &length, &mode);
-	else if (is_cppi_enabled(hw_ep->musb) || tusb_dma_omap(hw_ep->musb) ||
-		 musb_dma_sprd(hw_ep->musb))
+	else if (is_cppi_enabled(hw_ep->musb) || tusb_dma_omap(hw_ep->musb))
 		musb_tx_dma_set_mode_cppi_tusb(hw_ep, urb, &mode);
-	else
+	else if (musb_dma_sprd(hw_ep->musb)) {
+		void __iomem *epio = hw_ep->regs;
+		u16 csr;
+
+		if (length > channel->max_len)
+			length = channel->max_len;
+
+		channel->actual_len = 0;
+		mode = 1;
+		channel->desired_mode = 1;
+
+		/*
+		 * Unisoc MUSB DMA operates in mode 1 with AUTOSET enabled, and
+		 * TXCSR must be configured before starting the DMA channel.
+		 */
+		csr = musb_readw(epio, MUSB_TXCSR);
+		csr |= MUSB_TXCSR_AUTOSET | MUSB_TXCSR_DMAMODE |
+		       MUSB_TXCSR_DMAENAB | MUSB_TXCSR_MODE;
+		musb_writew(epio, MUSB_TXCSR, csr);
+		csr = musb_readw(epio, MUSB_TXCSR);
+	} else
 		return false;
 
 	qh->segsize = length;
@@ -659,6 +677,8 @@ static bool musb_tx_dma_program(struct dma_controller *dma,
 
 		csr = musb_readw(epio, MUSB_TXCSR);
 		csr &= ~(MUSB_TXCSR_AUTOSET | MUSB_TXCSR_DMAENAB);
+		musb_writew(epio, MUSB_TXCSR, csr | MUSB_TXCSR_H_WZC_BITS);
+		csr &= ~MUSB_TXCSR_DMAMODE;
 		musb_writew(epio, MUSB_TXCSR, csr | MUSB_TXCSR_H_WZC_BITS);
 		return false;
 	}
@@ -863,8 +883,7 @@ finish:
 
 		/* kick things off */
 
-		if ((is_cppi_enabled(musb) || tusb_dma_omap(musb) ||
-		     musb_dma_sprd(musb)) && dma_channel) {
+		if ((is_cppi_enabled(musb) || tusb_dma_omap(musb)) && dma_channel) {
 			/* Candidate for DMA */
 			dma_channel->actual_len = 0L;
 			qh->segsize = len;
@@ -1323,8 +1342,10 @@ done:
 			 * read for debouncing...
 			 */
 			tx_csr &= musb_readw(epio, MUSB_TXCSR);
-			if (tx_csr & MUSB_TXCSR_TXPKTRDY) {
-				tx_csr &= ~(MUSB_TXCSR_DMAENAB |
+			if ((tx_csr & MUSB_TXCSR_TXPKTRDY) ||
+			    musb_dma_sprd(musb)) {
+				tx_csr &= ~(MUSB_TXCSR_AUTOSET |
+					    MUSB_TXCSR_DMAENAB |
 					    MUSB_TXCSR_TXPKTRDY);
 				musb_writew(epio, MUSB_TXCSR,
 					    tx_csr | MUSB_TXCSR_H_WZC_BITS);
@@ -1414,8 +1435,7 @@ done:
 	} else if ((usb_pipeisoc(pipe) || transfer_pending) && dma) {
 		if (musb_tx_dma_program(musb->dma_controller, hw_ep, qh, urb,
 				offset, length)) {
-			if (is_cppi_enabled(musb) || tusb_dma_omap(musb) ||
-			    musb_dma_sprd(musb))
+			if (is_cppi_enabled(musb) || tusb_dma_omap(musb))
 				musb_h_tx_dma_start(hw_ep);
 			return;
 		}
@@ -1867,7 +1887,7 @@ void musb_host_rx(struct musb *musb, u8 epnum)
 
 	/* FIXME this is _way_ too much in-line logic for Mentor DMA */
 	if (!musb_dma_inventra(musb) && !musb_dma_ux500(musb) &&
-	    (rx_csr & MUSB_RXCSR_H_REQPKT)) {
+	    !musb_dma_sprd(musb) && (rx_csr & MUSB_RXCSR_H_REQPKT)) {
 		/* REVISIT this happened for a while on some short reads...
 		 * the cleanup still needs investigation... looks bad...
 		 * and also duplicates dma cleanup code above ... plus,
@@ -1928,7 +1948,9 @@ void musb_host_rx(struct musb *musb, u8 epnum)
 
 		/* we are expecting IN packets */
 		if ((musb_dma_inventra(musb) || musb_dma_ux500(musb) ||
-		    musb_dma_cppi41(musb) || musb_dma_sprd(musb)) && dma) {
+		    musb_dma_cppi41(musb) ||
+		    (musb_dma_sprd(musb) && musb_readw(epio, MUSB_RXCOUNT))) &&
+		    dma) {
 			musb_dbg(hw_ep->musb,
 				"RX%d count %d, buffer 0x%llx len %d/%d",
 				epnum, musb_readw(epio, MUSB_RXCOUNT),
@@ -1944,7 +1966,7 @@ void musb_host_rx(struct musb *musb, u8 epnum)
 				dev_err(musb->controller, "error: rx_dma failed\n");
 		}
 
-		if (!dma) {
+		if (!dma || (musb_dma_sprd(musb) && !musb_readw(epio, MUSB_RXCOUNT))) {
 			unsigned int received_len;
 
 			/* Unmap the buffer so that CPU can use it */
@@ -2647,7 +2669,7 @@ static int musb_map_urb_for_dma(struct usb_hcd *hcd, struct urb *urb,
 	 * For such engine implemented (un)map_urb_for_dma hooks.
 	 * Do not use these hooks for RTL<1.8
 	 */
-	if (musb->hwvers < MUSB_HWVERS_1800)
+	if (musb->hwvers < MUSB_HWVERS_1800 && !musb_dma_sprd(musb))
 		return usb_hcd_map_urb_for_dma(hcd, urb, mem_flags);
 
 	ret = musb_alloc_temp_buffer(urb, mem_flags);
@@ -2668,7 +2690,7 @@ static void musb_unmap_urb_for_dma(struct usb_hcd *hcd, struct urb *urb)
 	usb_hcd_unmap_urb_for_dma(hcd, urb);
 
 	/* Do not use this hook for RTL<1.8 (see description above) */
-	if (musb->hwvers < MUSB_HWVERS_1800)
+	if (musb->hwvers < MUSB_HWVERS_1800 && !musb_dma_sprd(musb))
 		return;
 
 	musb_free_temp_buffer(urb);
@@ -2749,7 +2771,7 @@ int musb_host_setup(struct musb *musb, int power_budget)
 	if (musb->xceiv) {
 		otg_set_host(musb->xceiv->otg, &hcd->self);
 		musb->xceiv->otg->host = &hcd->self;
-	} else {
+	} else if (!(musb_dma_sprd(musb) && musb->port_mode == MUSB_OTG)) {
 		phy_set_mode(musb->phy, PHY_MODE_USB_HOST);
 	}
 
