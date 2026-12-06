@@ -202,16 +202,22 @@ static void sipc_rx_callback(struct mbox_client *mbox_client, void *msg_data)
 			if (!test_and_set_bit(SIPC_REMOTE_OPEN, &channel->state))
 				queue_work(sipc->wq, &channel->state_work);
 
-			sipc_send(channel, SMSG_TYPE_OPEN, SMSG_OPEN_MAGIC, 0);
+			if (!test_and_set_bit(SIPC_LOCAL_OPEN, &channel->state))
+				sipc_send(channel, SMSG_TYPE_OPEN, SMSG_OPEN_MAGIC, 0);
 		}
 	} else if (msg->type == SMSG_TYPE_CLOSE) {
 		dev_dbg(&sipc->dev, "remote side is closing channel %d\n", msg->channel);
 
 		if (channel) {
+			clear_bit(SIPC_LOCAL_OPEN, &channel->state);
 			if (test_and_clear_bit(SIPC_REMOTE_OPEN, &channel->state))
 				queue_work(sipc->wq, &channel->state_work);
 		}
 	} else if (channel && channel->ops) {
+		if (test_bit(SIPC_LOCAL_OPEN, &channel->state) &&
+		    !test_and_set_bit(SIPC_REMOTE_OPEN, &channel->state))
+			queue_work(sipc->wq, &channel->state_work);
+
 		channel->ops->rx(channel, msg->type, msg->cmd, msg->value);
 	}
 }
@@ -452,6 +458,18 @@ unregister:
 	return ERR_PTR(ret);
 }
 EXPORT_SYMBOL_GPL(sprd_sipc_register);
+
+void sprd_sipc_open_channels(struct sprd_sipc *sipc)
+{
+	struct sipc_channel *channel;
+	unsigned long id;
+
+	xa_for_each_start(&sipc->channels, id, channel, 0) {
+		if (!test_and_set_bit(SIPC_LOCAL_OPEN, &channel->state))
+			sipc_send(channel, SMSG_TYPE_OPEN, SMSG_OPEN_MAGIC, 0);
+	}
+}
+EXPORT_SYMBOL_GPL(sprd_sipc_open_channels);
 
 void sprd_sipc_unregister(struct sprd_sipc *sipc)
 {

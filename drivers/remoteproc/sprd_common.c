@@ -69,5 +69,12 @@ int devm_sprd_rproc_add_sipc_subdev(struct rproc *rproc,
 }
 EXPORT_SYMBOL_GPL(devm_sprd_rproc_add_sipc_subdev);
 
+void sprd_rproc_sipc_open_channels(struct sprd_sipc_subdev *sd)
+{
+	if (sd->sipc)
+		sprd_sipc_open_channels(sd->sipc);
+}
+EXPORT_SYMBOL_GPL(sprd_rproc_sipc_open_channels);
+
 MODULE_DESCRIPTION("Unisoc remoteproc helper driver");
 MODULE_LICENSE("GPL");
