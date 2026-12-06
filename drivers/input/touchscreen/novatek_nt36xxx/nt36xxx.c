@@ -2559,36 +2559,31 @@ static int nvt_charger_notifier_callback(struct notifier_block *nb,
 								unsigned long val, void *v)
 {
 	int ret = 0;
-	struct power_supply *psy = NULL;
+	struct power_supply *psy = v;
 	union power_supply_propval prop;
 	struct nvt_ts_data *ts = container_of(nb, struct nvt_ts_data, charger_notif);
 
-	if(ts->fw_update_stat != 1)
-		return 0;
+	if (ts->fw_update_stat != 1 || val != PSY_EVENT_PROP_CHANGED ||
+	    !psy || !psy->desc || !psy->desc->name)
+		return NOTIFY_DONE;
 
-	psy= power_supply_get_by_name("usb");
-	if (!psy) {
-		NVT_ERR("Couldn't get usbpsy\n");
-		return -EINVAL;
-	}
-	if (!strcmp(psy->desc->name, "usb")) {
-		if (psy && ts && val == POWER_SUPPLY_PROP_STATUS) {
-			ret = power_supply_get_property(psy, POWER_SUPPLY_PROP_ONLINE, &prop);
-			NVT_LOG("nvt_charger_notifier_callback, prop.intval=%d,usb_plug_status=%d!\n",prop.intval,ts->usb_plug_status);
-			if (ret < 0) {
-				NVT_ERR("Couldn't get POWER_SUPPLY_PROP_ONLINE rc=%d\n", ret);
-				return ret;
-			} else {
-				if(prop.intval != ts->usb_plug_status) {
-					NVT_LOG("usb_plug_status = %d\n", prop.intval);
-					ts->usb_plug_status = prop.intval;
-					if((POWER_ON_STATUS == ts->power_status) && (ts->nvt_charger_notify_wq != NULL))
-						queue_work(ts->nvt_charger_notify_wq, &ts->charger_notify_work);
-				}
-			}
+	if (!strcmp(psy->desc->name, "sgm4154x-charger") ||
+	    !strcmp(psy->desc->name, "usb")) {
+		ret = power_supply_get_property(psy, POWER_SUPPLY_PROP_ONLINE, &prop);
+		if (ret < 0) {
+			NVT_ERR("Couldn't get POWER_SUPPLY_PROP_ONLINE rc=%d\n", ret);
+			return NOTIFY_OK;
 		}
+		if (prop.intval != ts->usb_plug_status) {
+			NVT_LOG("usb_plug_status = %d\n", prop.intval);
+			ts->usb_plug_status = prop.intval;
+			if ((POWER_ON_STATUS == ts->power_status) && (ts->nvt_charger_notify_wq != NULL))
+				queue_work(ts->nvt_charger_notify_wq, &ts->charger_notify_work);
+		}
+		return NOTIFY_OK;
 	}
-	return 0;
+
+	return NOTIFY_DONE;
 }
 
 void nvt_charger_init(void)
@@ -2615,7 +2610,9 @@ void nvt_charger_init(void)
 	* event, and will cause miss to set TP into charger state.
 	* So check PS state in probe.
 	*/
-	psy = power_supply_get_by_name("usb");
+	psy = power_supply_get_by_name("sgm4154x-charger");
+	if (!psy)
+		psy = power_supply_get_by_name("usb");
 	if (psy) {
 		ret = power_supply_get_property(psy, POWER_SUPPLY_PROP_ONLINE, &prop);
 		if (ret < 0) {
@@ -2624,6 +2621,7 @@ void nvt_charger_init(void)
 			ts->usb_plug_status = prop.intval;
 			NVT_LOG("boot check usb_plug_status = %d\n", prop.intval);
 		}
+		power_supply_put(psy);
 	}
 }
 /*Tab A8 code for SR-AX6300-01-376 by luxinjun at 2021/09/10 end*/
