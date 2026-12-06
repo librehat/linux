@@ -307,7 +307,7 @@
 		pmsys: remoteproc@800000 {
 			compatible = "sprd,ums512-pmsys";
 			reg = <0x0 0x800000 0x0 0x4e000>;
-			dma-ranges = <0x18000000 0x0 0x88000000 0x08000000>;
+			sprd,smem-remap = <0x18000000 0x0 0x88000000 0x08000000>;
 			#address-cells = <1>;
 			#size-cells = <1>;
 			sprd,syscon-aon-apb = <&aon_apb_regs>;
