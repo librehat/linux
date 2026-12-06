@@ -114,6 +114,7 @@ static int sprd_pmsys_load(struct rproc *rproc, const struct firmware *fw)
 static int sprd_pmsys_start(struct rproc *rproc)
 {
 	struct sprd_pmsys *p = rproc->priv;
+	u32 val;
 	int ret;
 
 	p->attached = false;
@@ -125,6 +126,14 @@ static int sprd_pmsys_start(struct rproc *rproc)
 	/* start processor */
 	regmap_clear_bits(p->aon_apb_regs, p->info->corereset_reg,
 			  p->info->corereset_mask);
+
+	if (regmap_read(p->aon_apb_regs, p->info->corereset_reg, &val) == 0 &&
+	    (val & p->info->corereset_mask)) {
+		dev_err(p->dev,
+			"corereset (0x%x) remained asserted; TrustZone/kernelbootcp is required to start pmsys\n",
+			val);
+		return -EACCES;
+	}
 
 	return 0;
 }
