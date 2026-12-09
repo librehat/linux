@@ -851,6 +851,10 @@
 			reg = <0 0x62100000 0 0x1000>;
 			clocks = <&mm_gate CLK_MM_CKG_EB>, <&ext_26m>;
 			clock-names = "enable", "ext-26m";
+			assigned-clocks = <&mm_clk CLK_MM_AHB>,
+					  <&mm_clk CLK_MM_MTX>;
+			assigned-clock-parents = <&pll2 CLK_TWPLL_153M6>,
+						 <&pll2 CLK_TWPLL_512M>;
 			power-domains = <&pmu UMS512_POWER_DOMAIN_MM>;
 			#clock-cells = <1>;
 		};
