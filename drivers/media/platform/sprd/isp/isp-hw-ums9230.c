@@ -175,10 +175,11 @@ void sprd_isp_hw_init_common(struct sprd_isp *isp, const u32 *cfg_map,
 	val |= FIELD_PREP(ISP_CFAE_ROUND_DIFF_12_THR, 200);
 	writel(val, isp->base + ISP_CFAE_INTP_CFG5);
 
-	/* Enable interrupts */
+	/* Clear and enable interrupts */
 	for (i = 0; i < SPRD_ISP_NUM_CONTEXTS; i++) {
 		void __iomem *intc_base = isp->base + isp_intc_base_map[i];
 
+		writel(0xffffffff, intc_base + ISP_INT_CLR0);
 		writel(0xffffffff, intc_base + ISP_INT_EN0);
 	}
 }

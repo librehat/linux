@@ -296,24 +296,6 @@ static int sprd_isp_probe(struct platform_device *pdev)
 	if (IS_ERR(isp->base))
 		return PTR_ERR(isp->base);
 
-	for (i = 0; i < SPRD_ISP_NUM_IRQS; i++) {
-		char name[32];
-
-		isp->irq[i] = platform_get_irq(pdev, i);
-		if (isp->irq[i] <= 0)
-			return -EINVAL;
-
-		snprintf(name, sizeof(name), "sprd-isp-ch%d", i);
-
-		ret = devm_request_irq(&pdev->dev, isp->irq[i],
-				       isp->hw->handle_irq,
-				       0, name, isp);
-		if (ret) {
-			dev_err(&pdev->dev, "failed to request irq[%d]\n", i);
-			return ret;
-		}
-	}
-
 	ret = devm_clk_bulk_get_all(&pdev->dev, &isp->clks);
 	if (ret < 0)
 		return dev_err_probe(&pdev->dev, ret,
@@ -338,6 +320,26 @@ static int sprd_isp_probe(struct platform_device *pdev)
 		ret = dev_err_probe(&pdev->dev, PTR_ERR(isp->ahb_reset),
 				    "failed to get AHB reset");
 		goto err_disable_clk;
+	}
+
+	for (i = 0; i < SPRD_ISP_NUM_IRQS; i++) {
+		char name[32];
+
+		isp->irq[i] = platform_get_irq(pdev, i);
+		if (isp->irq[i] <= 0) {
+			ret = -EINVAL;
+			goto err_disable_clk;
+		}
+
+		snprintf(name, sizeof(name), "sprd-isp-ch%d", i);
+
+		ret = devm_request_irq(&pdev->dev, isp->irq[i],
+				       isp->hw->handle_irq,
+				       0, name, isp);
+		if (ret) {
+			dev_err(&pdev->dev, "failed to request irq[%d]\n", i);
+			goto err_disable_clk;
+		}
 	}
 
 	isp->mdev.dev = &pdev->dev;
@@ -371,6 +373,9 @@ static int sprd_isp_probe(struct platform_device *pdev)
 	ret = devm_pm_runtime_enable(&pdev->dev);
 	if (ret)
 		goto err_unregister_mdev;
+
+	dev_info(&pdev->dev, "registered %d ISP contexts\n",
+		 SPRD_ISP_NUM_CONTEXTS);
 
 	return 0;
 
