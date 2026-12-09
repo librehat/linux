@@ -142,6 +142,8 @@ static int sprd_csi_set_fmt(struct v4l2_subdev *sd,
 	src_fmt = v4l2_subdev_state_get_format(sd_state, SPRD_CSI_PAD_SRC);
 	*src_fmt = *sink_fmt;
 
+	fmt->format = *sink_fmt;
+
 	return 0;
 }
 
