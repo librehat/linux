@@ -25,6 +25,8 @@ static const u32 sprd_csi_formats[] = {
 static int sprd_csi_s_power(struct v4l2_subdev *sd, int enable)
 {
 	struct sprd_csi *csi = container_of(sd, struct sprd_csi, subdev);
+	struct clk *mipi_gate = csi->mipi_gate ? csi->mipi_gate :
+						 csi->camsys->mipi_gate;
 	int ret;
 
 	dev_dbg(csi->dev, "%s(%d)\n", __func__, enable);
@@ -34,25 +36,41 @@ static int sprd_csi_s_power(struct v4l2_subdev *sd, int enable)
 
 		ret = clk_prepare_enable(csi->camsys->cphy_cfg_en);
 		if (ret)
-			return ret;
-		ret = clk_prepare_enable(csi->camsys->mipi_gate);
+			goto err_power_phy;
+		ret = clk_prepare_enable(csi->camsys->mm_cphy_en);
 		if (ret)
-			return ret;
+			goto err_cphy_cfg;
+		ret = clk_prepare_enable(mipi_gate);
+		if (ret)
+			goto err_mm_cphy;
 		ret = clk_prepare_enable(csi->mipi_clk);
 		if (ret)
-			return ret;
+			goto err_mipi_gate;
 		ret = clk_prepare_enable(csi->clk);
 		if (ret)
-			return ret;
+			goto err_mipi_clk;
 	} else {
 		clk_disable_unprepare(csi->clk);
 		clk_disable_unprepare(csi->mipi_clk);
-		clk_disable_unprepare(csi->camsys->mipi_gate);
+		clk_disable_unprepare(mipi_gate);
+		clk_disable_unprepare(csi->camsys->mm_cphy_en);
 		clk_disable_unprepare(csi->camsys->cphy_cfg_en);
 		csi->hw->power_phy(csi, 0);
 	}
 
 	return 0;
+
+err_mipi_clk:
+	clk_disable_unprepare(csi->mipi_clk);
+err_mipi_gate:
+	clk_disable_unprepare(mipi_gate);
+err_mm_cphy:
+	clk_disable_unprepare(csi->camsys->mm_cphy_en);
+err_cphy_cfg:
+	clk_disable_unprepare(csi->camsys->cphy_cfg_en);
+err_power_phy:
+	csi->hw->power_phy(csi, 0);
+	return ret;
 }
 
 static int sprd_csi_s_stream(struct v4l2_subdev *sd, int enable)
@@ -249,6 +267,12 @@ int sprd_csi_register(struct sprd_camsys *cs, unsigned int index)
 	csi->mipi_clk = devm_clk_get(csi->dev, name);
 	if (IS_ERR(csi->mipi_clk))
 		return dev_err_probe(csi->dev, PTR_ERR(csi->mipi_clk),
+				     "cannot get %s clock\n", name);
+
+	snprintf(name, sizeof(name), "mipi_gate%d", csi->index);
+	csi->mipi_gate = devm_clk_get_optional(csi->dev, name);
+	if (IS_ERR(csi->mipi_gate))
+		return dev_err_probe(csi->dev, PTR_ERR(csi->mipi_gate),
 				     "cannot get %s clock\n", name);
 
 	sd->internal_ops = &sprd_csi_internal_ops;

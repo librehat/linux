@@ -22,18 +22,34 @@ static int sprd_camsys_link_entities(struct sprd_camsys *cs)
 	unsigned int i, j;
 	int ret;
 
-	for (i = 0; i < SPRD_CSI_NUM; i++) {
-		for (j = 0; j < SPRD_DCAM_NUM; j++) {
+	if (cs->hw->fixed_csi_dcam) {
+		for (i = 0; i < min(SPRD_CSI_NUM, SPRD_DCAM_NUM); i++) {
 			ret = media_create_pad_link(
 				&cs->csi[i].subdev.entity,
 				SPRD_CSI_PAD_SRC,
-				&cs->dcam[j].subdev.entity,
+				&cs->dcam[i].subdev.entity,
 				SPRD_DCAM_PAD_INPUT, 0);
 			if (ret < 0) {
 				dev_err(&cs->pdev->dev,
 					"Failed to link CSI%d to DCAM%d\n",
-					i, j);
+					i, i);
 				return ret;
+			}
+		}
+	} else {
+		for (i = 0; i < SPRD_CSI_NUM; i++) {
+			for (j = 0; j < SPRD_DCAM_NUM; j++) {
+				ret = media_create_pad_link(
+					&cs->csi[i].subdev.entity,
+					SPRD_CSI_PAD_SRC,
+					&cs->dcam[j].subdev.entity,
+					SPRD_DCAM_PAD_INPUT, 0);
+				if (ret < 0) {
+					dev_err(&cs->pdev->dev,
+						"Failed to link CSI%d to DCAM%d\n",
+						i, j);
+					return ret;
+				}
 			}
 		}
 	}
@@ -150,65 +166,46 @@ static int sprd_camsys_subdev_bound(struct v4l2_async_notifier *notifier,
 				    struct v4l2_subdev *subdev,
 				    struct v4l2_async_connection *async)
 {
+	struct sprd_camsys *cs =
+		container_of(notifier, struct sprd_camsys, notifier);
 	struct sprd_camsys_sensor_link *sl =
 		container_of(async, struct sprd_camsys_sensor_link, async);
+	struct media_entity *sensor = &subdev->entity;
+	unsigned int i, ncsi, sensor_pad;
+	int ret;
 
 	subdev->host_priv = sl;
 
-	return 0;
-}
+	for (i = 0; i < sensor->num_pads; i++) {
+		if (sensor->pads[i].flags & MEDIA_PAD_FL_SOURCE)
+			break;
+	}
+	if (i == sensor->num_pads) {
+		dev_err(cs->mdev.dev,
+			"No source pad in external entity %s\n", sensor->name);
+		return -EINVAL;
+	}
+	sensor_pad = i;
 
-static int sprd_camsys_subdev_complete(struct v4l2_async_notifier *notifier)
-{
-	struct sprd_camsys *cs =
-		container_of(notifier, struct sprd_camsys, notifier);
-	struct v4l2_subdev *sd;
-	struct media_entity *sensor;
-	unsigned int i, sensor_pad;
-	int ret;
-
-	list_for_each_entry(sd, &cs->v4l2_dev.subdevs, list) {
-		struct sprd_camsys_sensor_link *sl = sd->host_priv;
-
-		if (!sl)
-			continue;
-
-		sensor = &sd->entity;
-
-		for (i = 0; i < sensor->num_pads; i++) {
-			if (sensor->pads[i].flags & MEDIA_PAD_FL_SOURCE)
-				break;
-		}
-		if (i == sensor->num_pads) {
+	ncsi = cs->hw->fixed_csi_dcam ? min(SPRD_CSI_NUM, SPRD_DCAM_NUM) :
+					SPRD_CSI_NUM;
+	for (i = 0; i < ncsi; i++) {
+		ret = media_create_pad_link(sensor, sensor_pad,
+					    &cs->csi[i].subdev.entity,
+					    SPRD_CSI_PAD_SINK, 0);
+		if (ret < 0) {
 			dev_err(cs->mdev.dev,
-				"No source pad in external entity\n");
-			return -EINVAL;
-		}
-		sensor_pad = i;
-
-		for (i = 0; i < SPRD_CSI_NUM; i++) {
-			ret = media_create_pad_link(sensor, sensor_pad,
-				&cs->csi[i].subdev.entity,
-				SPRD_CSI_PAD_SINK, 0);
-			if (ret < 0) {
-				dev_err(cs->mdev.dev,
-					"Failed to link %s to CSI%d\n",
-					sensor->name, i);
-				return ret;
-			}
+				"Failed to link %s to CSI%d\n",
+				sensor->name, i);
+			return ret;
 		}
 	}
 
-	ret = v4l2_device_register_subdev_nodes(&cs->v4l2_dev);
-	if (ret < 0)
-		return ret;
-
-	return media_device_register(&cs->mdev);
+	return v4l2_device_register_subdev_nodes(&cs->v4l2_dev);
 }
 
 static const struct v4l2_async_notifier_operations sprd_camsys_notifier_ops = {
 	.bound = sprd_camsys_subdev_bound,
-	.complete = sprd_camsys_subdev_complete,
 };
 
 static const struct media_device_ops sprd_camsys_media_ops = {
@@ -218,6 +215,7 @@ static const struct media_device_ops sprd_camsys_media_ops = {
 static int sprd_camsys_probe(struct platform_device *pdev)
 {
 	struct sprd_camsys *cs;
+	struct resource *res;
 	unsigned int i;
 	int ret;
 
@@ -246,17 +244,34 @@ static int sprd_camsys_probe(struct platform_device *pdev)
 		return PTR_ERR(cs->anlg_phy_regs);
 	}
 
+	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "dcam_axi");
+	if (res) {
+		cs->dcam_axi_regs = devm_ioremap_resource(&pdev->dev, res);
+		if (IS_ERR(cs->dcam_axi_regs))
+			return PTR_ERR(cs->dcam_axi_regs);
+	}
+
 	cs->dcam_clk = devm_clk_get(&pdev->dev, "dcam");
 	if (IS_ERR(cs->dcam_clk))
 		return dev_err_probe(&pdev->dev, PTR_ERR(cs->dcam_clk),
 				     "cannot get DCAM clock\n");
+
+	cs->dcam_axi_clk = devm_clk_get_optional(&pdev->dev, "dcam_axi");
+	if (IS_ERR(cs->dcam_axi_clk))
+		return dev_err_probe(&pdev->dev, PTR_ERR(cs->dcam_axi_clk),
+				     "cannot get DCAM AXI clock\n");
 
 	cs->cphy_cfg_en = devm_clk_get(&pdev->dev, "cphy_cfg_en");
 	if (IS_ERR(cs->cphy_cfg_en))
 		return dev_err_probe(&pdev->dev, PTR_ERR(cs->cphy_cfg_en),
 				     "cannot get CPHY_CFG_EN clock\n");
 
-	cs->mipi_gate = devm_clk_get(&pdev->dev, "mipi_gate");
+	cs->mm_cphy_en = devm_clk_get_optional(&pdev->dev, "mm_cphy");
+	if (IS_ERR(cs->mm_cphy_en))
+		return dev_err_probe(&pdev->dev, PTR_ERR(cs->mm_cphy_en),
+				     "cannot get MM CPHY clock\n");
+
+	cs->mipi_gate = devm_clk_get_optional(&pdev->dev, "mipi_gate");
 	if (IS_ERR(cs->mipi_gate))
 		return dev_err_probe(&pdev->dev, PTR_ERR(cs->mipi_gate),
 				     "cannot get MIPI gate clock\n");
@@ -299,16 +314,26 @@ static int sprd_camsys_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_unregister_dcam;
 
+	ret = v4l2_device_register_subdev_nodes(&cs->v4l2_dev);
+	if (ret < 0)
+		goto err_unregister_dcam;
+
+	ret = media_device_register(&cs->mdev);
+	if (ret)
+		goto err_unregister_dcam;
+
 	ret = v4l2_async_nf_register(&cs->notifier);
 	if (ret) {
 		dev_err(&pdev->dev,
 			"failed to register async subdev notifier: %d\n",
 			ret);
-		goto err_unregister_dcam;
+		goto err_unregister_mdev;
 	}
 
 	return 0;
 
+err_unregister_mdev:
+	media_device_unregister(&cs->mdev);
 err_unregister_dcam:
 	while (i--)
 		sprd_dcam_unregister(cs, i);
@@ -343,6 +368,7 @@ static void sprd_camsys_remove(struct platform_device *pdev)
 }
 
 static const struct of_device_id sprd_camsys_of_match[] = {
+	{ .compatible = "sprd,ums512-camsys", .data = &ums512_camsys_info },
 	{ .compatible = "sprd,ums9230-camsys", .data = &ums9230_camsys_info },
 	{ }
 };
