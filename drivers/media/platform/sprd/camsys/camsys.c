@@ -201,6 +201,8 @@ static int sprd_camsys_subdev_bound(struct v4l2_async_notifier *notifier,
 		}
 	}
 
+	dev_info(cs->mdev.dev, "bound sensor %s\n", sensor->name);
+
 	return v4l2_device_register_subdev_nodes(&cs->v4l2_dev);
 }
 
@@ -329,6 +331,8 @@ static int sprd_camsys_probe(struct platform_device *pdev)
 			ret);
 		goto err_unregister_mdev;
 	}
+
+	dev_info(&pdev->dev, "registered camera subsystem\n");
 
 	return 0;
 
