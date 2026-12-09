@@ -864,7 +864,7 @@
 			clocks = <&mm_gate CLK_ISP_AHB_EB>,
 				 <&mm_gate CLK_ISP_AXI_EB>;
 			assigned-clocks = <&mm_clk CLK_ISP>;
-			assigned-clock-parents = <&pll2 CLK_ISPPLL_468M>;
+			assigned-clock-parents = <&pll2 CLK_TWPLL_512M>;
 			resets = <&mm_gate RESET_MM_AHB_ISP_SOFT_RST>,
 				 <&mm_gate RESET_MM_AHB_ISP_AHB_SOFT_RST>;
 			reset-names = "core", "ahb";
