@@ -1133,4 +1133,26 @@
 #define ISP_AFBC_STORE_NFULL_LEVEL			0x002C
 #define ISP_AFBC_STORE_P0				0x0030
 
+#define ISP_CFG_RANGE(first, last) \
+	((first) | (((last) + 4 - (first)) << 16))
+#define ISP_CFG_REG(reg) ISP_CFG_RANGE(reg, reg)
+
+struct sprd_isp;
+struct sprd_isp_ctx;
+union sprd_isp_config_block;
+
+void sprd_isp_hw_init_common(struct sprd_isp *isp, const u32 *cfg_map,
+			     size_t cfg_map_len);
+int sprd_isp_hw_set_formats(struct sprd_isp *isp, int ctx_id);
+int sprd_isp_hw_start_slice(struct sprd_isp *isp, int ctx_id,
+			    dma_addr_t *in_addr, dma_addr_t *out_addr,
+			    u32 *in_pitch, u32 *out_pitch,
+			    void (*config_scaler)(struct sprd_isp_ctx *ctx));
+void sprd_isp_hw_stop(struct sprd_isp *isp);
+irqreturn_t sprd_isp_hw_handle_irq(int irq, void *devdata);
+void sprd_isp_hw_config_ccm(struct sprd_isp *isp, int ctx_id,
+			    union sprd_isp_config_block block);
+void sprd_isp_hw_config_gamma(struct sprd_isp *isp, int ctx_id,
+			      union sprd_isp_config_block block);
+
 #endif

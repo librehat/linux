@@ -18,11 +18,6 @@ static const u32 isp_intc_base_map[SPRD_ISP_NUM_CONTEXTS] = {
 	ISP_C1_INT_BASE,
 };
 
-#define ISP_CFG_RANGE(first, last) \
-	((first) | (((last) + 4 - (first)) << 16))
-
-#define ISP_CFG_REG(reg) ISP_CFG_RANGE(reg, reg)
-
 /*
  * This array is passed to the hardware and defines which registers are updated
  * from the configuration memory. When implementing a module, make sure its
@@ -75,7 +70,8 @@ static const u32 isp_cfg_map[] = {
 		      ISP_STORE_PRE_CAP_BASE + ISP_STORE_SLICE_V_PITCH),
 };
 
-static void isp_init_regs(struct sprd_isp *isp)
+void sprd_isp_hw_init_common(struct sprd_isp *isp, const u32 *cfg_map,
+			     size_t cfg_map_len)
 {
 	u32 i, val;
 
@@ -95,8 +91,6 @@ static void isp_init_regs(struct sprd_isp *isp)
 	writel(1, isp->base + ISP_COMMON_PMU_RAM_MASK);
 
 	/* Disable unused modules */
-	writel(ISP_GTM_HIST_BYPASS | ISP_GTM_MAP_BYPASS,
-	       isp->base + ISP_GTM_GLB_CTRL);
 	writel(ISP_FBD_RAW_BYPASS, isp->base + ISP_FBD_RAW_SEL);
 	writel(ISP_GRGB_BYPASS, isp->base + ISP_GRGB_CTRL);
 	writel(ISP_VST_BYPASS, isp->base + ISP_VST_PARA);
@@ -132,14 +126,14 @@ static void isp_init_regs(struct sprd_isp *isp)
 	writel(0, isp->base + ISP_YUV_SCALER_VID_BASE + ISP_YUV_SCALER_CFG);
 
 	/* Enable the CFG module */
-	val = FIELD_PREP(ISP_CFG_NUM_OF_MOD, ARRAY_SIZE(isp_cfg_map));
+	val = FIELD_PREP(ISP_CFG_NUM_OF_MOD, cfg_map_len);
 	val |= FIELD_PREP(ISP_CFG_SDW_MODE, 1);
 	val |= ISP_CFG_TM_BYPASS;
 	writel(val, isp->base + ISP_CFG_PARAMETER);
 
-	for (i = 0; i < ARRAY_SIZE(isp_cfg_map); i++) {
-		writel(isp_cfg_map[i], isp->base + ISP_CFG0_BUF + i * 4);
-		writel(isp_cfg_map[i], isp->base + ISP_CFG1_BUF + i * 4);
+	for (i = 0; i < cfg_map_len; i++) {
+		writel(cfg_map[i], isp->base + ISP_CFG0_BUF + i * 4);
+		writel(cfg_map[i], isp->base + ISP_CFG1_BUF + i * 4);
 	}
 
 	for (i = 0; i < SPRD_ISP_NUM_CONTEXTS; i++) {
@@ -190,6 +184,11 @@ static void isp_init_regs(struct sprd_isp *isp)
 }
 
 static int isp_set_formats(struct sprd_isp *isp, int ctx_id)
+{
+	return sprd_isp_hw_set_formats(isp, ctx_id);
+}
+
+int sprd_isp_hw_set_formats(struct sprd_isp *isp, int ctx_id)
 {
 	struct sprd_isp_ctx *ctx = &isp->context[ctx_id];
 	void __iomem *store_base = ctx->cfg_base + ISP_STORE_PRE_CAP_BASE;
@@ -315,8 +314,8 @@ static int isp_set_formats(struct sprd_isp *isp, int ctx_id)
 	return 0;
 }
 
-static void isp_config_ccm(struct sprd_isp *isp, int ctx_id,
-			   union sprd_isp_config_block block)
+void sprd_isp_hw_config_ccm(struct sprd_isp *isp, int ctx_id,
+			    union sprd_isp_config_block block)
 {
 	struct sprd_isp_ctx *ctx = &isp->context[ctx_id];
 	struct sprd_camsys_ccm_config *ccm = block.ccm;
@@ -349,13 +348,21 @@ static void isp_config_ccm(struct sprd_isp *isp, int ctx_id,
 	writel(val, ctx->cfg_base + ISP_CMC10_MATRIX4);
 }
 
-static void isp_config_gamma(struct sprd_isp *isp, int ctx_id,
-			     union sprd_isp_config_block block)
+void sprd_isp_hw_config_gamma(struct sprd_isp *isp, int ctx_id,
+			      union sprd_isp_config_block block)
 {
 	struct sprd_isp_ctx *ctx = &isp->context[ctx_id];
 	struct sprd_camsys_gamma_config *gamma = block.gamma;
+	const struct {
+		u32 offset;
+		const __u8 *tbl;
+	} channels[] = {
+		{ ISP_FGAMMA_R_BUF0, gamma->r_tbl },
+		{ ISP_FGAMMA_G_BUF0, gamma->g_tbl },
+		{ ISP_FGAMMA_B_BUF0, gamma->b_tbl },
+	};
 	void *dest;
-	u32 i;
+	u32 i, c;
 
 	if (block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) {
 		writel(ISP_GAMMA_BYPASS, ctx->cfg_base + ISP_GAMMA_PARAM);
@@ -364,22 +371,13 @@ static void isp_config_gamma(struct sprd_isp *isp, int ctx_id,
 
 	writel(0, ctx->cfg_base + ISP_GAMMA_PARAM);
 
-	dest = ctx->cfg_base + ISP_FGAMMA_R_BUF0;
-	for (i = 0; i < ARRAY_SIZE(gamma->r_tbl) - 1; i++) {
-		writel((gamma->r_tbl[i] << 8) | gamma->r_tbl[i + 1], dest);
-		dest += 4;
-	}
-
-	dest = ctx->cfg_base + ISP_FGAMMA_G_BUF0;
-	for (i = 0; i < ARRAY_SIZE(gamma->r_tbl) - 1; i++) {
-		writel((gamma->r_tbl[i] << 8) | gamma->r_tbl[i + 1], dest);
-		dest += 4;
-	}
-
-	dest = ctx->cfg_base + ISP_FGAMMA_B_BUF0;
-	for (i = 0; i < ARRAY_SIZE(gamma->r_tbl) - 1; i++) {
-		writel((gamma->r_tbl[i] << 8) | gamma->r_tbl[i + 1], dest);
-		dest += 4;
+	for (c = 0; c < ARRAY_SIZE(channels); c++) {
+		dest = ctx->cfg_base + channels[c].offset;
+		for (i = 0; i < ARRAY_SIZE(gamma->r_tbl) - 1; i++) {
+			writel((channels[c].tbl[i] << 8) |
+			       channels[c].tbl[i + 1], dest);
+			dest += 4;
+		}
 	}
 }
 
@@ -479,9 +477,10 @@ static void isp_config_scaler(struct sprd_isp_ctx *ctx)
 		ver_tap_num);
 }
 
-static int isp_start_slice(struct sprd_isp *isp, int ctx_id,
-			   dma_addr_t *in_addr, dma_addr_t *out_addr,
-			   u32 *in_pitch, u32 *out_pitch)
+int sprd_isp_hw_start_slice(struct sprd_isp *isp, int ctx_id,
+			    dma_addr_t *in_addr, dma_addr_t *out_addr,
+			    u32 *in_pitch, u32 *out_pitch,
+			    void (*config_scaler)(struct sprd_isp_ctx *ctx))
 {
 	struct sprd_isp_ctx *ctx = &isp->context[ctx_id];
 	void __iomem *scaler_base = ctx->cfg_base + ISP_YUV_SCALER_PRE_CAP_BASE;
@@ -526,7 +525,7 @@ static int isp_start_slice(struct sprd_isp *isp, int ctx_id,
 	 * should not change until the next frame.
 	 */
 	if (ctx->slice_idx == 0)
-		isp_config_scaler(ctx);
+		config_scaler(ctx);
 
 	val = FIELD_PREP(ISP_DIM_Y, ctx->output.rect.height);
 	val |= FIELD_PREP(ISP_DIM_X, ctx->output.rect.width);
@@ -546,7 +545,7 @@ static int isp_start_slice(struct sprd_isp *isp, int ctx_id,
 	return 0;
 }
 
-static void isp_stop(struct sprd_isp *isp)
+void sprd_isp_hw_stop(struct sprd_isp *isp)
 {
 	u32 i, val;
 
@@ -568,7 +567,7 @@ static void isp_stop(struct sprd_isp *isp)
 	reset_control_deassert(isp->reset);
 }
 
-static irqreturn_t isp_handle_irq(int irq, void *devdata)
+irqreturn_t sprd_isp_hw_handle_irq(int irq, void *devdata)
 {
 	struct sprd_isp *isp = devdata;
 	u32 i, int_sts;
@@ -598,17 +597,32 @@ static irqreturn_t isp_handle_irq(int irq, void *devdata)
 	return IRQ_HANDLED;
 }
 
+static void ums9230_isp_init_regs(struct sprd_isp *isp)
+{
+	sprd_isp_hw_init_common(isp, isp_cfg_map, ARRAY_SIZE(isp_cfg_map));
+	writel(ISP_GTM_HIST_BYPASS | ISP_GTM_MAP_BYPASS,
+	       isp->base + ISP_GTM_GLB_CTRL);
+}
+
+static int ums9230_isp_start_slice(struct sprd_isp *isp, int ctx_id,
+				   dma_addr_t *in_addr, dma_addr_t *out_addr,
+				   u32 *in_pitch, u32 *out_pitch)
+{
+	return sprd_isp_hw_start_slice(isp, ctx_id, in_addr, out_addr,
+				       in_pitch, out_pitch, isp_config_scaler);
+}
+
 const struct sprd_isp_hardware ums9230_isp_hw = {
 	.config_block = {
-		[SPRD_ISP_BLOCK_CCM] = isp_config_ccm,
-		[SPRD_ISP_BLOCK_GAMMA] = isp_config_gamma,
+		[SPRD_ISP_BLOCK_CCM] = sprd_isp_hw_config_ccm,
+		[SPRD_ISP_BLOCK_GAMMA] = sprd_isp_hw_config_gamma,
 	},
 
-	.init_regs = isp_init_regs,
+	.init_regs = ums9230_isp_init_regs,
 	.set_formats = isp_set_formats,
-	.start_slice = isp_start_slice,
-	.stop = isp_stop,
-	.handle_irq = isp_handle_irq,
+	.start_slice = ums9230_isp_start_slice,
+	.stop = sprd_isp_hw_stop,
+	.handle_irq = sprd_isp_hw_handle_irq,
 
 	.max_width = 2560,
 	.max_height = 9000,

@@ -93,7 +93,8 @@ struct sprd_isp {
 
 	struct reset_control *reset;
 	struct reset_control *ahb_reset;
-	struct clk *clk;
+	struct clk_bulk_data *clks;
+	int num_clks;
 	int irq[SPRD_ISP_NUM_IRQS];
 	void __iomem *base;
 
@@ -142,5 +143,6 @@ struct sprd_isp_hardware {
 };
 
 extern const struct sprd_isp_hardware ums9230_isp_hw;
+extern const struct sprd_isp_hardware ums512_isp_hw;
 
 #endif

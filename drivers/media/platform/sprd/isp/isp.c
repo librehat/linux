@@ -314,14 +314,15 @@ static int sprd_isp_probe(struct platform_device *pdev)
 		}
 	}
 
-	isp->clk = devm_clk_get(&pdev->dev, NULL);
-	if (IS_ERR(isp->clk))
-		return dev_err_probe(&pdev->dev, PTR_ERR(isp->clk),
-				     "failed to get clock");
+	ret = devm_clk_bulk_get_all(&pdev->dev, &isp->clks);
+	if (ret < 0)
+		return dev_err_probe(&pdev->dev, ret,
+				     "failed to get clocks");
+	isp->num_clks = ret;
 
-	ret = clk_prepare_enable(isp->clk);
+	ret = clk_bulk_prepare_enable(isp->num_clks, isp->clks);
 	if (ret) {
-		dev_err(&pdev->dev, "failed to enable clock\n");
+		dev_err(&pdev->dev, "failed to enable clocks\n");
 		return ret;
 	}
 
@@ -382,7 +383,7 @@ err_unregister_contexts:
 err_cleanup_mdev:
 	media_device_cleanup(&isp->mdev);
 err_disable_clk:
-	clk_disable_unprepare(isp->clk);
+	clk_bulk_disable_unprepare(isp->num_clks, isp->clks);
 	return ret;
 }
 
@@ -398,13 +399,18 @@ static void sprd_isp_remove(struct platform_device *pdev)
 
 	v4l2_device_unregister(&isp->v4l2_dev);
 	media_device_cleanup(&isp->mdev);
+
+	pm_runtime_disable(&pdev->dev);
+	if (!pm_runtime_status_suspended(&pdev->dev))
+		clk_bulk_disable_unprepare(isp->num_clks, isp->clks);
+	pm_runtime_set_suspended(&pdev->dev);
 }
 
 static int sprd_isp_runtime_suspend(struct device *dev)
 {
 	struct sprd_isp *isp = dev_get_drvdata(dev);
 
-	clk_disable_unprepare(isp->clk);
+	clk_bulk_disable_unprepare(isp->num_clks, isp->clks);
 
 	return 0;
 }
@@ -414,9 +420,9 @@ static int sprd_isp_runtime_resume(struct device *dev)
 	struct sprd_isp *isp = dev_get_drvdata(dev);
 	int ret;
 
-	ret = clk_prepare_enable(isp->clk);
+	ret = clk_bulk_prepare_enable(isp->num_clks, isp->clks);
 	if (ret) {
-		dev_err(dev, "failed to enable clock\n");
+		dev_err(dev, "failed to enable clocks\n");
 		return ret;
 	}
 
@@ -431,6 +437,7 @@ static const struct dev_pm_ops sprd_isp_pm_ops = {
 };
 
 static const struct of_device_id sprd_isp_of_match[] = {
+	{ .compatible = "sprd,ums512-isp", .data = &ums512_isp_hw },
 	{ .compatible = "sprd,ums9230-isp", .data = &ums9230_isp_hw },
 	{ }
 };
