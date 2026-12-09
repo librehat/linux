@@ -15,6 +15,9 @@ description:
   interface and CCI (I2C compatible) control bus. The output format
   is raw Bayer.
 
+allOf:
+  - $ref: /schemas/media/video-interface-devices.yaml#
+
 properties:
   compatible:
     const: galaxycore,gc08a3
@@ -37,7 +40,7 @@ properties:
 
   port:
     $ref: /schemas/graph.yaml#/$defs/port-base
-    additionalProperties: false
+    unevaluatedProperties: false
     description:
       Output port node, single endpoint describing the CSI-2 transmitter.
 
@@ -77,7 +80,7 @@ required:
   - reset-gpios
   - port
 
-additionalProperties: false
+unevaluatedProperties: false
 
 examples:
   - |
