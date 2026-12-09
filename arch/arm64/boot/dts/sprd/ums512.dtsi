@@ -8,6 +8,7 @@
 #include <dt-bindings/clock/sprd,ums512-clk.h>
 #include <dt-bindings/interrupt-controller/arm-gic.h>
 #include <dt-bindings/power/sprd,ums512-power.h>
+#include <dt-bindings/reset/sprd,ums512-reset.h>
 
 / {
 	interrupt-parent = <&gic>;
@@ -590,8 +591,15 @@
 		};
 
 		pin_ctrl_regs: syscon@32450000 {
-			compatible = "sprd,ums512-glbregs", "syscon";
+			compatible = "sprd,ums512-glbregs", "syscon",
+				     "simple-mfd";
 			reg = <0 0x32450000 0 0x1000>;
+
+			i2c0_mux: mux-controller {
+				compatible = "mmio-mux";
+				#mux-control-cells = <1>;
+				mux-reg-masks = <0x18 0x00000fff>;
+			};
 		};
 
 		aon_apb_regs: syscon@327d0000 {
@@ -747,6 +755,7 @@
 				clock-names = "enable";
 				power-domains = <&pmu UMS512_POWER_DOMAIN_MM>;
 				#clock-cells = <1>;
+				#reset-cells = <1>;
 			};
 		};
 
@@ -844,6 +853,115 @@
 			clock-names = "enable", "ext-26m";
 			power-domains = <&pmu UMS512_POWER_DOMAIN_MM>;
 			#clock-cells = <1>;
+		};
+
+		isp: isp@62000000 {
+			compatible = "sprd,ums512-isp";
+			reg = <0 0x62000000 0 0x40000>;
+			interrupts = <GIC_SPI 43 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 44 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "ch0", "ch1";
+			clocks = <&mm_gate CLK_ISP_AHB_EB>,
+				 <&mm_gate CLK_ISP_AXI_EB>;
+			assigned-clocks = <&mm_clk CLK_ISP>;
+			assigned-clock-parents = <&pll2 CLK_ISPPLL_468M>;
+			resets = <&mm_gate RESET_MM_AHB_ISP_SOFT_RST>,
+				 <&mm_gate RESET_MM_AHB_ISP_AHB_SOFT_RST>;
+			reset-names = "core", "ahb";
+			power-domains = <&pmu UMS512_POWER_DOMAIN_MM>;
+			iommus = <&iommu_isp>;
+			status = "disabled";
+		};
+
+		iommu_isp: iommu@620ff000 {
+			compatible = "sprd,iommu-v1";
+			reg = <0 0x620ff000 0 0x80>;
+			clocks = <&mm_gate CLK_ISP_AHB_EB>;
+			power-domains = <&pmu UMS512_POWER_DOMAIN_MM>;
+			sprd,iova-range = <0x40000000 0x20000000>;
+			#iommu-cells = <0>;
+			status = "disabled";
+		};
+
+		camsys: camera-subsystem@62300000 {
+			compatible = "sprd,ums512-camsys";
+			reg = <0 0x62300000 0 0x1000>,
+			      <0 0x62400000 0 0x1000>,
+			      <0 0x62500000 0 0x1000>,
+			      <0 0x62900000 0 0x1000>,
+			      <0 0x62901000 0 0x1000>,
+			      <0 0x62902000 0 0x1000>,
+			      <0 0x62903000 0 0x1000>;
+			reg-names = "csi0",
+				    "csi1",
+				    "csi2",
+				    "dcam0",
+				    "dcam1",
+				    "dcam2",
+				    "dcam_axi";
+			interrupts = <GIC_SPI 57 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 58 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 59 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "dcam0", "dcam1", "dcam2";
+			clocks = <&aonapb_gate CLK_CPHY_CFG_EN>,
+				 <&mm_gate CLK_MM_CPHY_EB>,
+				 <&mm_gate CLK_MM_CSI0_EB>,
+				 <&mm_gate CLK_MM_CSI1_EB>,
+				 <&mm_gate CLK_MM_CSI2_EB>,
+				 <&mm_clk CLK_MIPI_CSI0>,
+				 <&mm_clk CLK_MIPI_CSI1>,
+				 <&mm_clk CLK_MIPI_CSI2>,
+				 <&mm_gate CLK_MM_MIPI_CSI0_EB>,
+				 <&mm_gate CLK_MM_MIPI_CSI1_EB>,
+				 <&mm_gate CLK_MM_MIPI_CSI2_EB>,
+				 <&mm_gate CLK_MM_DCAM_EB>,
+				 <&mm_gate CLK_DCAM_AXI_EB>;
+			clock-names = "cphy_cfg_en",
+				      "mm_cphy",
+				      "csi0",
+				      "csi1",
+				      "csi2",
+				      "mipi_csi0",
+				      "mipi_csi1",
+				      "mipi_csi2",
+				      "mipi_gate0",
+				      "mipi_gate1",
+				      "mipi_gate2",
+				      "dcam",
+				      "dcam_axi";
+			assigned-clocks = <&mm_clk CLK_DCAM_IF>,
+					  <&mm_clk CLK_DCAM_AXI>;
+			assigned-clock-parents = <&pll2 CLK_ISPPLL_468M>,
+						 <&pll2 CLK_ISPPLL_468M>;
+			resets = <&mm_gate RESET_MM_AHB_MIPI_CSI0_SOFT_RST>,
+				 <&mm_gate RESET_MM_AHB_MIPI_CSI1_SOFT_RST>,
+				 <&mm_gate RESET_MM_AHB_MIPI_CSI2_SOFT_RST>,
+				 <&mm_gate RESET_MM_AHB_DCAM0_SOFT_RST>,
+				 <&mm_gate RESET_MM_AHB_DCAM1_SOFT_RST>,
+				 <&mm_gate RESET_MM_AHB_DCAM2_SOFT_RST>,
+				 <&mm_gate RESET_MM_AHB_DCAM_AXI_SOFT_RST>;
+			reset-names = "csi0",
+				      "csi1",
+				      "csi2",
+				      "dcam0",
+				      "dcam1",
+				      "dcam2",
+				      "dcam_axi";
+			sprd,syscon-mm-ahb = <&mm_ahb_regs>;
+			sprd,syscon-anlg-phy = <&anlg_phy_g10_regs>;
+			power-domains = <&pmu UMS512_POWER_DOMAIN_MM>;
+			iommus = <&iommu_dcam>;
+			status = "disabled";
+		};
+
+		iommu_dcam: iommu@6290f000 {
+			compatible = "sprd,iommu-v1";
+			reg = <0 0x6290f000 0 0x80>;
+			clocks = <&mm_gate CLK_MM_DCAM_EB>;
+			power-domains = <&pmu UMS512_POWER_DOMAIN_MM>;
+			sprd,iova-range = <0x40000000 0x40000000>;
+			#iommu-cells = <0>;
+			status = "disabled";
 		};
 
 		/* SoC Funnel */
