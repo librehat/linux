@@ -138,6 +138,7 @@ int sprd_isp_start(struct sprd_isp *isp, int ctx_id)
 
 void sprd_isp_try_stop(struct sprd_isp *isp, int ctx_id, int node_idx)
 {
+	const u32 both = BIT(SPRD_ISP_INPUT) | BIT(SPRD_ISP_OUTPUT);
 	struct sprd_isp_ctx *ctx = &isp->context[ctx_id];
 	unsigned long flags;
 	int i;
@@ -155,9 +156,9 @@ void sprd_isp_try_stop(struct sprd_isp *isp, int ctx_id, int node_idx)
 
 	ctx->streaming &= ~BIT(node_idx);
 
-	/* Only stop the ISP if no other context is streaming. */
+	/* Only keep the ISP running if another context has both queues streaming. */
 	for (i = 0; i < SPRD_ISP_NUM_CONTEXTS; i++) {
-		if (isp->context[i].streaming)
+		if ((isp->context[i].streaming & both) == both)
 			goto out;
 	}
 
@@ -167,6 +168,7 @@ void sprd_isp_try_stop(struct sprd_isp *isp, int ctx_id, int node_idx)
 	for (i = 0; i < SPRD_ISP_NUM_CONTEXTS; i++) {
 		ctx = &isp->context[i];
 
+		ctx->running = false;
 		sprd_isp_video_cancel(&ctx->input);
 		sprd_isp_video_cancel(&ctx->output);
 	}
