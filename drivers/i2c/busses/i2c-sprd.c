@@ -12,10 +12,12 @@
 #include <linux/init.h>
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
+#include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/regmap.h>
 
 #define I2C_CTL			0x00
 #define I2C_ADDR_CFG		0x04
@@ -81,6 +83,10 @@ struct sprd_i2c {
 	struct i2c_adapter adap;
 	struct device *dev;
 	void __iomem *base;
+	struct regmap *pin_ctrl_regs;
+	u32 pin_mux_reg;
+	u32 pin_mux_mask;
+	u32 pin_mux_val;
 	struct i2c_msg *msg;
 	struct clk *clk;
 	u32 src_clk;
@@ -353,6 +359,10 @@ static void sprd_i2c_enable(struct sprd_i2c *i2c_dev)
 {
 	u32 tmp = I2C_DVD_OPT;
 
+	if (i2c_dev->pin_ctrl_regs)
+		regmap_update_bits(i2c_dev->pin_ctrl_regs, i2c_dev->pin_mux_reg,
+				   i2c_dev->pin_mux_mask, i2c_dev->pin_mux_val);
+
 	writel(tmp, i2c_dev->base + I2C_CTL);
 
 	sprd_i2c_set_full_thld(i2c_dev, I2C_FIFO_FULL_THLD);
@@ -527,6 +537,28 @@ static int sprd_i2c_probe(struct platform_device *pdev)
 	ret = sprd_i2c_clk_init(i2c_dev);
 	if (ret)
 		return ret;
+
+	i2c_dev->pin_ctrl_regs = syscon_regmap_lookup_by_phandle(dev->of_node,
+								 "sprd,syscon-pin-ctrl");
+	if (IS_ERR(i2c_dev->pin_ctrl_regs)) {
+		ret = PTR_ERR(i2c_dev->pin_ctrl_regs);
+		if (ret != -ENODEV && ret != -ENOENT)
+			return dev_err_probe(dev, ret,
+					     "failed to get pin ctrl syscon\n");
+		i2c_dev->pin_ctrl_regs = NULL;
+	} else {
+		u32 mux_cfg[3];
+
+		ret = of_property_read_u32_array(dev->of_node,
+						 "sprd,pin-mux-cfg",
+						 mux_cfg, ARRAY_SIZE(mux_cfg));
+		if (ret)
+			return dev_err_probe(dev, ret,
+					     "failed to read sprd,pin-mux-cfg\n");
+		i2c_dev->pin_mux_reg = mux_cfg[0];
+		i2c_dev->pin_mux_mask = mux_cfg[1];
+		i2c_dev->pin_mux_val = mux_cfg[2];
+	}
 
 	platform_set_drvdata(pdev, i2c_dev);
 
