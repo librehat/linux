@@ -1437,9 +1437,16 @@ static const struct acpi_device_id hi556_acpi_ids[] = {
 MODULE_DEVICE_TABLE(acpi, hi556_acpi_ids);
 #endif
 
+static const struct of_device_id hi556_of_match[] = {
+	{ .compatible = "hynix,hi556" },
+	{ /* sentinel */ }
+};
+MODULE_DEVICE_TABLE(of, hi556_of_match);
+
 static struct i2c_driver hi556_i2c_driver = {
 	.driver = {
 		.name = "hi556",
+		.of_match_table = hi556_of_match,
 		.acpi_match_table = ACPI_PTR(hi556_acpi_ids),
 		.pm = pm_sleep_ptr(&hi556_pm_ops),
 	},
