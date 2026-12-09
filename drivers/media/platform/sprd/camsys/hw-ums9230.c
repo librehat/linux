@@ -138,7 +138,7 @@ static const struct sprd_csi_hw_ops ums9230_csi_ops = {
 	.connect_dcam = ums9230_csi_connect_dcam,
 };
 
-static const struct sprd_camsys_fmt_config ums9230_camsys_formats[] = {
+const struct sprd_camsys_fmt_config ums9230_camsys_formats[SPRD_CAMSYS_NUM_FORMATS] = {
 	SPRD_CAMSYS_FMT(SBGGR8_1X8, SBGGR8, 1, 8),
 	SPRD_CAMSYS_FMT(SGBRG8_1X8, SGBRG8, 1, 8),
 	SPRD_CAMSYS_FMT(SGRBG8_1X8, SGRBG8, 1, 8),
@@ -155,5 +155,5 @@ const struct sprd_camsys_hardware ums9230_camsys_info = {
 	.max_width = 8048,
 	.max_height = 6036,
 	.formats = ums9230_camsys_formats,
-	.num_formats = ARRAY_SIZE(ums9230_camsys_formats),
+	.num_formats = SPRD_CAMSYS_NUM_FORMATS,
 };

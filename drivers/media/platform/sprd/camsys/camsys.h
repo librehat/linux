@@ -165,6 +165,7 @@ struct sprd_csi {
 
 	struct clk *clk;
 	struct clk *mipi_clk;
+	struct clk *mipi_gate;
 	void __iomem *regs;
 	unsigned int phy_id;
 	unsigned int dcam_id;
@@ -240,14 +241,19 @@ struct sprd_camsys {
 	struct platform_device *pdev;
 	struct regmap *cam_ahb_regs;
 	struct regmap *anlg_phy_regs;
+	void __iomem *dcam_axi_regs;
 	struct clk *dcam_clk;
+	struct clk *dcam_axi_clk;
 	struct clk *cphy_cfg_en;
+	struct clk *mm_cphy_en;
 	struct clk *mipi_gate;
 };
 
 struct sprd_camsys_hardware {
 	const struct sprd_csi_hw_ops *csi_ops;
 	const struct sprd_dcam_hw_ops *dcam_ops;
+	void (*axi_init)(struct sprd_camsys *cs);
+	bool fixed_csi_dcam;
 	unsigned int max_width;
 	unsigned int max_height;
 	const struct sprd_camsys_fmt_config *formats;
@@ -255,7 +261,10 @@ struct sprd_camsys_hardware {
 };
 
 extern const struct sprd_dcam_hw_ops ums9230_dcam_ops;
+#define SPRD_CAMSYS_NUM_FORMATS	8
+extern const struct sprd_camsys_fmt_config ums9230_camsys_formats[SPRD_CAMSYS_NUM_FORMATS];
 extern const struct sprd_camsys_hardware ums9230_camsys_info;
+extern const struct sprd_camsys_hardware ums512_camsys_info;
 
 static inline int sprd_csi_port_get_lane_count(unsigned int port)
 {
@@ -268,6 +277,7 @@ static inline int sprd_csi_port_get_lane_count(unsigned int port)
 	case CAMSYS_CSI_S:
 	case CAMSYS_CSI_RO_M:
 	case CAMSYS_CSI_RO_S:
+	case CAMSYS_CSI_2LANE:
 		return 2;
 	default:
 		return -EINVAL;

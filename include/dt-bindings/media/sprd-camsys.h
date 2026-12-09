@@ -15,5 +15,6 @@
 #define CAMSYS_CSI_RO_M_S	4
 #define CAMSYS_CSI_RO_M		5
 #define CAMSYS_CSI_RO_S		6
+#define CAMSYS_CSI_2LANE	7
 
 #endif /* __DT_BINDINGS_SPRD_CAMSYS_H__ */

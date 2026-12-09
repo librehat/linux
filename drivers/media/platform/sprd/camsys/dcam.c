@@ -59,11 +59,17 @@ static int sprd_dcam_s_power(struct v4l2_subdev *sd, int enable)
 	dev_dbg(dcam->dev, "%s(%d)\n", __func__, enable);
 
 	if (enable) {
-		ret = clk_prepare_enable(dcam->camsys->dcam_clk);
+		ret = clk_prepare_enable(dcam->camsys->dcam_axi_clk);
 		if (ret)
 			return ret;
+		ret = clk_prepare_enable(dcam->camsys->dcam_clk);
+		if (ret) {
+			clk_disable_unprepare(dcam->camsys->dcam_axi_clk);
+			return ret;
+		}
 	} else {
 		clk_disable_unprepare(dcam->camsys->dcam_clk);
+		clk_disable_unprepare(dcam->camsys->dcam_axi_clk);
 	}
 
 	return 0;
@@ -97,6 +103,9 @@ static int sprd_dcam_s_stream(struct v4l2_subdev *sd, int enable)
 		/* Prepare for the first frame. */
 		dcam->sequence = 0;
 		sprd_dcam_next_frame(dcam);
+
+		if (dcam->camsys->hw->axi_init)
+			dcam->camsys->hw->axi_init(dcam->camsys);
 
 		dcam->hw->start(dcam);
 	} else {

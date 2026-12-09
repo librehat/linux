@@ -16,23 +16,17 @@ description:
 
 properties:
   compatible:
-    const: sprd,ums9230-camsys
+    enum:
+      - sprd,ums512-camsys
+      - sprd,ums9230-camsys
 
   clocks:
     minItems: 9
-    maxItems: 9
+    maxItems: 13
 
   clock-names:
-    items:
-      - const: cphy_cfg_en
-      - const: csi0
-      - const: csi1
-      - const: csi2
-      - const: mipi_csi0
-      - const: mipi_csi1
-      - const: mipi_csi2
-      - const: mipi_gate
-      - const: dcam
+    minItems: 9
+    maxItems: 13
 
   interrupts:
     minItems: 3
@@ -47,6 +41,9 @@ properties:
   iommus:
     maxItems: 1
 
+  power-domains:
+    maxItems: 1
+
   ports:
     $ref: /schemas/graph.yaml#/properties/ports
 
@@ -56,8 +53,8 @@ properties:
         unevaluatedProperties: false
         description: CSI 4-lane input port
 
-        properties:
-          endpoint:
+        patternProperties:
+          '^endpoint(@[0-9a-f]+)?$':
             $ref: video-interfaces.yaml#
             unevaluatedProperties: false
 
@@ -190,6 +187,25 @@ properties:
             required:
               - data-lanes
 
+      port@7: # CAMSYS_CSI_2LANE
+        $ref: /schemas/graph.yaml#/$defs/port-base
+        unevaluatedProperties: false
+        description: CSI 2-lane input port
+
+        properties:
+          endpoint:
+            $ref: video-interfaces.yaml#
+            unevaluatedProperties: false
+
+            properties:
+              data-lanes:
+                items:
+                  - const: 0
+                  - const: 1
+
+            required:
+              - data-lanes
+
     allOf:
       - anyOf:
           - required: [port@0]
@@ -199,6 +215,7 @@ properties:
           - required: [port@4]
           - required: [port@5]
           - required: [port@6]
+          - required: [port@7]
 
       - if:
           required: [port@1] # CAMSYS_CSI_M_S
@@ -281,6 +298,53 @@ required:
   - sprd,syscon-anlg-phy
 
 additionalProperties: false
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: sprd,ums9230-camsys
+    then:
+      properties:
+        clocks:
+          maxItems: 9
+        clock-names:
+          items:
+            - const: cphy_cfg_en
+            - const: csi0
+            - const: csi1
+            - const: csi2
+            - const: mipi_csi0
+            - const: mipi_csi1
+            - const: mipi_csi2
+            - const: mipi_gate
+            - const: dcam
+
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: sprd,ums512-camsys
+    then:
+      properties:
+        clocks:
+          minItems: 13
+        clock-names:
+          items:
+            - const: cphy_cfg_en
+            - const: mm_cphy
+            - const: csi0
+            - const: csi1
+            - const: csi2
+            - const: mipi_csi0
+            - const: mipi_csi1
+            - const: mipi_csi2
+            - const: mipi_gate0
+            - const: mipi_gate1
+            - const: mipi_gate2
+            - const: dcam
+            - const: dcam_axi
 
 examples:
   - |
