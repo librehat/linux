@@ -14,6 +14,7 @@
 #include <dt-bindings/input/input.h>
 #include <dt-bindings/interrupt-controller/arm-gic.h>
 #include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/media/sprd-camsys.h>
 #include <dt-bindings/usb/pd.h>
 #include "ums512.dtsi"
 #include "sc2730.dtsi"
@@ -299,6 +300,133 @@
 	sprd-mtty {
 		compatible = "sprd,mtty";
 		sprd,name = "ttyBT";
+	};
+
+	i2c-mux {
+		compatible = "i2c-mux";
+		i2c-parent = <&i2c0>;
+		mux-controls = <&i2c0_mux 0>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		/*
+		 * Camera I2C bus (PIN_CTRL_REGS + 0x18 [11:0] = 0x040 routes AP_I2C0
+		 * to SCL0/SDA0 pads). Multiple second-sourced factory modules may share
+		 * Slot 0 (rear, 4-lane CSI0) and Slot 1 (front, 2-lane CSI1).
+		 */
+		i2c@40 {
+			reg = <0x40>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			camera@21 {
+				compatible = "hynix,hi846";
+				reg = <0x21>;
+				clocks = <&mm_gate CLK_MM_SENSOR0_EB>;
+				assigned-clocks = <&mm_clk CLK_SENSOR0>;
+				assigned-clock-parents = <&pll2 CLK_TWPLL_48M>;
+				assigned-clock-rates = <24000000>;
+				vddio-supply = <&vddcamio>;
+				vdda-supply = <&vddcama0>;
+				vddd-supply = <&vddcamd0>;
+				reset-gpios = <&ap_gpio 44 GPIO_ACTIVE_LOW>;
+				shutdown-gpios = <&ap_gpio 46 GPIO_ACTIVE_LOW>;
+				orientation = <1>;
+				rotation = <90>;
+
+				port {
+					rear_hi846_ep: endpoint {
+						remote-endpoint = <&csi_4lane_hi846_ep>;
+						data-lanes = <1 2 3 4>;
+						link-frequencies = /bits/ 64 <80000000 200000000>;
+					};
+				};
+			};
+
+			camera@31 {
+				compatible = "galaxycore,gc08a3";
+				reg = <0x31>;
+				clocks = <&mm_gate CLK_MM_SENSOR0_EB>;
+				assigned-clocks = <&mm_clk CLK_SENSOR0>;
+				assigned-clock-parents = <&pll2 CLK_TWPLL_48M>;
+				assigned-clock-rates = <24000000>;
+				dovdd-supply = <&vddcamio>;
+				avdd-supply = <&vddcama0>;
+				dvdd-supply = <&vddcamd0>;
+				reset-gpios = <&ap_gpio 44 GPIO_ACTIVE_LOW>;
+
+				port {
+					rear_gc08a3_ep: endpoint {
+						remote-endpoint = <&csi_4lane_gc08a3_ep>;
+						data-lanes = <1 2 3 4>;
+						link-frequencies = /bits/ 64 <336000000 207000000>;
+					};
+				};
+			};
+
+			camera@28 {
+				compatible = "hynix,hi556";
+				reg = <0x28>;
+				clocks = <&mm_gate CLK_MM_SENSOR1_EB>;
+				clock-names = "clk";
+				assigned-clocks = <&mm_clk CLK_SENSOR1>;
+				assigned-clock-parents = <&pll2 CLK_TWPLL_76M8>;
+				assigned-clock-rates = <19200000>;
+				dovdd-supply = <&vddcamio>;
+				avdd-supply = <&vddcama1>;
+				dvdd-supply = <&vddcamd1>;
+				reset-gpios = <&ap_gpio 45 GPIO_ACTIVE_LOW>;
+
+				port {
+					front_hi556_ep: endpoint {
+						remote-endpoint = <&csi_2lane_hi556_ep>;
+						data-lanes = <1 2>;
+						link-frequencies = /bits/ 64 <437000000>;
+					};
+				};
+			};
+		};
+
+		/*
+		 * Sensor hub I2C bus (PIN_CTRL_REGS + 0x18 [11:0] = 0x101 routes AP_I2C0
+		 * to SCL2/SDA2 pads, matching LK).
+		 */
+		i2c@101 {
+			reg = <0x101>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			imu@69 {
+				compatible = "bosch,bmi320";
+				reg = <0x69>;
+				vdd-supply = <&vddldo0>;
+				vddio-supply = <&avdd18>;
+				mount-matrix = "0", "1", "0",
+					       "-1", "0", "0",
+					       "0", "0", "1";
+			};
+
+			magnetometer@2c {
+				compatible = "qstcorp,qmc6308";
+				reg = <0x2c>;
+				vdd-supply = <&vddldo0>;
+			};
+
+			magnetometer@30 {
+				compatible = "memsic,mmc5603";
+				reg = <0x30>;
+			};
+
+			light-sensor@53 {
+				compatible = "liteon,ltr308";
+				reg = <0x53>;
+			};
+
+			light-sensor@48 {
+				compatible = "sensortek,stk3311";
+				reg = <0x48>;
+			};
+		};
 	};
 };
 
@@ -702,44 +830,90 @@
 };
 
 /*
- * Direct AP I2C access to the sensor hub bus by muxing PIN_CTRL_REGS + 0x18
- * from CM4 SP_I2C0 (0x00197040) to AP I2C0 (0x00197101), matching LK.
+ * I2C0 parent controller; physical pin multiplexing between cameras (0x040)
+ * and sensor hub sensors (0x101) is managed dynamically by i2c-mux above.
  */
 &i2c0 {
 	clock-frequency = <100000>;
-	sprd,syscon-pin-ctrl = <&pin_ctrl_regs>;
-	sprd,pin-mux-cfg = <0x18 0x00000fff 0x00000101>;
+	status = "okay";
+};
+
+/* Pin exact voltages on camera supplies since sensor drivers only toggle enable. */
+&vddcamio {
+	regulator-min-microvolt = <1800000>;
+	regulator-max-microvolt = <1800000>;
+};
+
+&vddcama0 {
+	regulator-min-microvolt = <2800000>;
+	regulator-max-microvolt = <2800000>;
+};
+
+&vddcama1 {
+	regulator-min-microvolt = <2800000>;
+	regulator-max-microvolt = <2800000>;
+};
+
+&vddcamd0 {
+	regulator-min-microvolt = <1200000>;
+	regulator-max-microvolt = <1200000>;
+};
+
+&vddcamd1 {
+	regulator-min-microvolt = <1200000>;
+	regulator-max-microvolt = <1200000>;
+};
+
+&vddcammot {
+	regulator-min-microvolt = <2800000>;
+	regulator-max-microvolt = <2800000>;
+};
+
+&iommu_dcam {
+	status = "okay";
+};
+
+&iommu_isp {
+	status = "okay";
+};
+
+&isp {
+	status = "okay";
+};
+
+&camsys {
 	status = "okay";
 
-	imu@69 {
-		compatible = "bosch,bmi320";
-		reg = <0x69>;
-		vdd-supply = <&vddldo0>;
-		vddio-supply = <&avdd18>;
-		mount-matrix = "0", "1", "0",
-			       "-1", "0", "0",
-			       "0", "0", "1";
-	};
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
 
-	magnetometer@2c {
-		compatible = "qstcorp,qmc6308";
-		reg = <0x2c>;
-		vdd-supply = <&vddldo0>;
-	};
+		port@CAMSYS_CSI_4LANE {
+			reg = <CAMSYS_CSI_4LANE>;
+			#address-cells = <1>;
+			#size-cells = <0>;
 
-	magnetometer@30 {
-		compatible = "memsic,mmc5603";
-		reg = <0x30>;
-	};
+			csi_4lane_hi846_ep: endpoint@0 {
+				reg = <0>;
+				data-lanes = <0 1 2 3>;
+				remote-endpoint = <&rear_hi846_ep>;
+			};
 
-	light-sensor@53 {
-		compatible = "liteon,ltr308";
-		reg = <0x53>;
-	};
+			csi_4lane_gc08a3_ep: endpoint@1 {
+				reg = <1>;
+				data-lanes = <0 1 2 3>;
+				remote-endpoint = <&rear_gc08a3_ep>;
+			};
+		};
 
-	light-sensor@48 {
-		compatible = "sensortek,stk3311";
-		reg = <0x48>;
+		port@CAMSYS_CSI_2LANE {
+			reg = <CAMSYS_CSI_2LANE>;
+
+			csi_2lane_hi556_ep: endpoint {
+				data-lanes = <0 1>;
+				remote-endpoint = <&front_hi556_ep>;
+			};
+		};
 	};
 };
 
