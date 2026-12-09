@@ -701,13 +701,45 @@
 	};
 };
 
-/* Sensor Hub (Cortex-M4 PMSYS over SIPC) and sensor power rails */
-&pmsys {
-	memory-region = <&pmsys_region>;
+/*
+ * Direct AP I2C access to the sensor hub bus by muxing PIN_CTRL_REGS + 0x18
+ * from CM4 SP_I2C0 (0x00197040) to AP I2C0 (0x00197101), matching LK.
+ */
+&i2c0 {
+	clock-frequency = <100000>;
+	sprd,syscon-pin-ctrl = <&pin_ctrl_regs>;
+	sprd,pin-mux-cfg = <0x18 0x00000fff 0x00000101>;
 	status = "okay";
 
-	sipc {
-		memory-region = <&sipc_pmsys_region>;
+	imu@69 {
+		compatible = "bosch,bmi320";
+		reg = <0x69>;
+		vdd-supply = <&vddldo0>;
+		vddio-supply = <&avdd18>;
+		mount-matrix = "0", "1", "0",
+			       "-1", "0", "0",
+			       "0", "0", "1";
+	};
+
+	magnetometer@2c {
+		compatible = "qstcorp,qmc6308";
+		reg = <0x2c>;
+		vdd-supply = <&vddldo0>;
+	};
+
+	magnetometer@30 {
+		compatible = "memsic,mmc5603";
+		reg = <0x30>;
+	};
+
+	light-sensor@53 {
+		compatible = "liteon,ltr308";
+		reg = <0x53>;
+	};
+
+	light-sensor@48 {
+		compatible = "sensortek,stk3311";
+		reg = <0x48>;
 	};
 };
 
