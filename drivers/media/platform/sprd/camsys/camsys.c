@@ -107,6 +107,22 @@ static int sprd_camsys_link_entities(struct sprd_camsys *cs)
 	return 0;
 }
 
+static const struct v4l2_async_notifier_operations sprd_camsys_notifier_ops;
+
+static void sprd_camsys_cleanup_notifiers(struct sprd_camsys *cs)
+{
+	struct sprd_camsys_sensor_notifier *sn, *tmp;
+
+	list_for_each_entry_safe(sn, tmp, &cs->notifiers, list) {
+		if (sn->registered) {
+			v4l2_async_nf_unregister(&sn->notifier);
+			sn->registered = false;
+		}
+		v4l2_async_nf_cleanup(&sn->notifier);
+		list_del(&sn->list);
+	}
+}
+
 static int sprd_camsys_parse_ports(struct sprd_camsys *cs)
 {
 	struct device_node *node, *remote;
@@ -114,6 +130,7 @@ static int sprd_camsys_parse_ports(struct sprd_camsys *cs)
 	int ret;
 
 	for_each_endpoint_of_node(cs->mdev.dev->of_node, node) {
+		struct sprd_camsys_sensor_notifier *sn;
 		struct sprd_camsys_sensor_link *sl;
 
 		remote = of_graph_get_remote_port_parent(node);
@@ -124,7 +141,19 @@ static int sprd_camsys_parse_ports(struct sprd_camsys *cs)
 			goto err_out;
 		}
 
-		sl = v4l2_async_nf_add_fwnode(&cs->notifier,
+		sn = devm_kzalloc(&cs->pdev->dev, sizeof(*sn), GFP_KERNEL);
+		if (!sn) {
+			of_node_put(remote);
+			ret = -ENOMEM;
+			goto err_out;
+		}
+
+		sn->cs = cs;
+		v4l2_async_nf_init(&sn->notifier, &cs->v4l2_dev);
+		sn->notifier.ops = &sprd_camsys_notifier_ops;
+		list_add_tail(&sn->list, &cs->notifiers);
+
+		sl = v4l2_async_nf_add_fwnode(&sn->notifier,
 					      of_fwnode_handle(remote),
 					      struct sprd_camsys_sensor_link);
 		of_node_put(remote);
@@ -159,6 +188,7 @@ static int sprd_camsys_parse_ports(struct sprd_camsys *cs)
 
 err_out:
 	of_node_put(node);
+	sprd_camsys_cleanup_notifiers(cs);
 	return ret;
 }
 
@@ -166,8 +196,10 @@ static int sprd_camsys_subdev_bound(struct v4l2_async_notifier *notifier,
 				    struct v4l2_subdev *subdev,
 				    struct v4l2_async_connection *async)
 {
-	struct sprd_camsys *cs =
-		container_of(notifier, struct sprd_camsys, notifier);
+	struct sprd_camsys_sensor_notifier *sn =
+		container_of(notifier, struct sprd_camsys_sensor_notifier,
+			     notifier);
+	struct sprd_camsys *cs = sn->cs;
 	struct sprd_camsys_sensor_link *sl =
 		container_of(async, struct sprd_camsys_sensor_link, async);
 	struct media_entity *sensor = &subdev->entity;
@@ -206,8 +238,18 @@ static int sprd_camsys_subdev_bound(struct v4l2_async_notifier *notifier,
 	return v4l2_device_register_subdev_nodes(&cs->v4l2_dev);
 }
 
+static int sprd_camsys_subdev_complete(struct v4l2_async_notifier *notifier)
+{
+	struct sprd_camsys_sensor_notifier *sn =
+		container_of(notifier, struct sprd_camsys_sensor_notifier,
+			     notifier);
+
+	return v4l2_device_register_subdev_nodes(&sn->cs->v4l2_dev);
+}
+
 static const struct v4l2_async_notifier_operations sprd_camsys_notifier_ops = {
 	.bound = sprd_camsys_subdev_bound,
+	.complete = sprd_camsys_subdev_complete,
 };
 
 static const struct media_device_ops sprd_camsys_media_ops = {
@@ -216,6 +258,7 @@ static const struct media_device_ops sprd_camsys_media_ops = {
 
 static int sprd_camsys_probe(struct platform_device *pdev)
 {
+	struct sprd_camsys_sensor_notifier *sn;
 	struct sprd_camsys *cs;
 	struct resource *res;
 	unsigned int i;
@@ -293,8 +336,7 @@ static int sprd_camsys_probe(struct platform_device *pdev)
 		goto err_cleanup_mdev;
 	}
 
-	v4l2_async_nf_init(&cs->notifier, &cs->v4l2_dev);
-	cs->notifier.ops = &sprd_camsys_notifier_ops;
+	INIT_LIST_HEAD(&cs->notifiers);
 
 	ret = sprd_camsys_parse_ports(cs);
 	if (ret)
@@ -313,31 +355,42 @@ static int sprd_camsys_probe(struct platform_device *pdev)
 	}
 
 	ret = sprd_camsys_link_entities(cs);
-	if (ret)
+	if (ret) {
+		i = SPRD_DCAM_NUM;
 		goto err_unregister_dcam;
+	}
 
 	ret = v4l2_device_register_subdev_nodes(&cs->v4l2_dev);
-	if (ret < 0)
+	if (ret < 0) {
+		i = SPRD_DCAM_NUM;
 		goto err_unregister_dcam;
+	}
 
 	ret = media_device_register(&cs->mdev);
-	if (ret)
-		goto err_unregister_dcam;
-
-	ret = v4l2_async_nf_register(&cs->notifier);
 	if (ret) {
-		dev_err(&pdev->dev,
-			"failed to register async subdev notifier: %d\n",
-			ret);
-		goto err_unregister_mdev;
+		i = SPRD_DCAM_NUM;
+		goto err_unregister_dcam;
+	}
+
+	list_for_each_entry(sn, &cs->notifiers, list) {
+		ret = v4l2_async_nf_register(&sn->notifier);
+		if (ret) {
+			dev_err(&pdev->dev,
+				"failed to register async subdev notifier: %d\n",
+				ret);
+			goto err_unregister_notifiers;
+		}
+		sn->registered = true;
 	}
 
 	dev_info(&pdev->dev, "registered camera subsystem\n");
 
 	return 0;
 
-err_unregister_mdev:
+err_unregister_notifiers:
+	sprd_camsys_cleanup_notifiers(cs);
 	media_device_unregister(&cs->mdev);
+	i = SPRD_DCAM_NUM;
 err_unregister_dcam:
 	while (i--)
 		sprd_dcam_unregister(cs, i);
@@ -345,6 +398,7 @@ err_unregister_dcam:
 err_unregister_csi:
 	while (i--)
 		sprd_csi_unregister(cs, i);
+	sprd_camsys_cleanup_notifiers(cs);
 err_unregister_v4l2:
 	v4l2_device_unregister(&cs->v4l2_dev);
 err_cleanup_mdev:
@@ -358,8 +412,7 @@ static void sprd_camsys_remove(struct platform_device *pdev)
 	struct sprd_camsys *cs = platform_get_drvdata(pdev);
 	unsigned int i;
 
-	v4l2_async_nf_unregister(&cs->notifier);
-	v4l2_async_nf_cleanup(&cs->notifier);
+	sprd_camsys_cleanup_notifiers(cs);
 
 	for (i = 0; i < SPRD_DCAM_NUM; i++)
 		sprd_dcam_unregister(cs, i);
