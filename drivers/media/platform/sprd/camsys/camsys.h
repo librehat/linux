@@ -7,6 +7,7 @@
 #define __SPRD_CAMSYS_COMMON_H
 
 #include <dt-bindings/media/sprd-camsys.h>
+#include <linux/list.h>
 #include <media/media-device.h>
 #include <media/v4l2-device.h>
 #include <media/videobuf2-v4l2.h>
@@ -230,11 +231,18 @@ struct sprd_camsys_sensor_link {
 	unsigned int phy_id;
 };
 
+struct sprd_camsys_sensor_notifier {
+	struct list_head list;
+	struct v4l2_async_notifier notifier;
+	struct sprd_camsys *cs;
+	bool registered;
+};
+
 struct sprd_camsys {
 	const struct sprd_camsys_hardware *hw;
 	struct media_device mdev;
 	struct v4l2_device v4l2_dev;
-	struct v4l2_async_notifier notifier;
+	struct list_head notifiers;
 	struct sprd_csi csi[SPRD_CSI_NUM];
 	struct sprd_dcam dcam[SPRD_DCAM_NUM];
 
