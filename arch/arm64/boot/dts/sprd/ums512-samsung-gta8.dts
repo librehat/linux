@@ -319,6 +319,12 @@
 			#address-cells = <1>;
 			#size-cells = <0>;
 
+			rear_vcm: camera-lens@c {
+				compatible = "dongwoon,dw9714";
+				reg = <0x0c>;
+				vcc-supply = <&vddcammot>;
+			};
+
 			camera@21 {
 				compatible = "hynix,hi846";
 				reg = <0x21>;
@@ -332,7 +338,8 @@
 				reset-gpios = <&ap_gpio 44 GPIO_ACTIVE_LOW>;
 				shutdown-gpios = <&ap_gpio 46 GPIO_ACTIVE_LOW>;
 				orientation = <1>;
-				rotation = <90>;
+				rotation = <270>;
+				lens-focus = <&rear_vcm>;
 
 				port {
 					rear_hi846_ep: endpoint {
@@ -354,6 +361,9 @@
 				avdd-supply = <&vddcama0>;
 				dvdd-supply = <&vddcamd0>;
 				reset-gpios = <&ap_gpio 44 GPIO_ACTIVE_LOW>;
+				orientation = <1>;
+				rotation = <270>;
+				lens-focus = <&rear_vcm>;
 
 				port {
 					rear_gc08a3_ep: endpoint {
