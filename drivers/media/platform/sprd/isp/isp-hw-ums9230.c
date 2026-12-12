@@ -125,16 +125,16 @@ void sprd_isp_hw_init_common(struct sprd_isp *isp, const u32 *cfg_map,
 
 	writel(0, isp->base + ISP_YUV_SCALER_VID_BASE + ISP_YUV_SCALER_CFG);
 
-	/* Enable the CFG module */
-	val = FIELD_PREP(ISP_CFG_NUM_OF_MOD, cfg_map_len);
-	val |= FIELD_PREP(ISP_CFG_SDW_MODE, 1);
-	val |= ISP_CFG_TM_BYPASS;
-	writel(val, isp->base + ISP_CFG_PARAMETER);
-
 	for (i = 0; i < cfg_map_len; i++) {
 		writel(cfg_map[i], isp->base + ISP_CFG0_BUF + i * 4);
 		writel(cfg_map[i], isp->base + ISP_CFG1_BUF + i * 4);
 	}
+
+	/* Enable the CFG module after loading the map table. */
+	val = FIELD_PREP(ISP_CFG_NUM_OF_MOD, cfg_map_len);
+	val |= FIELD_PREP(ISP_CFG_SDW_MODE, 1);
+	val |= ISP_CFG_TM_BYPASS;
+	writel(val, isp->base + ISP_CFG_PARAMETER);
 
 	for (i = 0; i < SPRD_ISP_NUM_CONTEXTS; i++) {
 		struct sprd_isp_ctx *ctx = &isp->context[i];
@@ -566,6 +566,8 @@ void sprd_isp_hw_stop(struct sprd_isp *isp)
 	udelay(10);
 	reset_control_deassert(isp->ahb_reset);
 	reset_control_deassert(isp->reset);
+
+	isp->hw->init_regs(isp);
 }
 
 irqreturn_t sprd_isp_hw_handle_irq(int irq, void *devdata)
@@ -587,6 +589,11 @@ irqreturn_t sprd_isp_hw_handle_irq(int irq, void *devdata)
 		writel(int_sts, intc_base + ISP_INT_CLR0);
 
 		dev_dbg(isp->dev, "ctx%d status %08x\n", i, int_sts);
+
+		if (int_sts & (ISP_IRQ_CFG_ERR | ISP_IRQ_MMU_ERR |
+			       ISP_IRQ_AXI_TIMEOUT))
+			dev_err_ratelimited(isp->dev, "ctx%d error IRQ %08x\n",
+					    i, int_sts);
 
 		if (int_sts & ISP_IRQ_ALL_DONE) {
 			spin_lock(&isp->lock);
