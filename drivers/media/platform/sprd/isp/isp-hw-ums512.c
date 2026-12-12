@@ -59,12 +59,20 @@ static const u32 ums512_isp_cfg_map[] = {
 	ISP_CFG_RANGE(ISP26_SCALER_PRE_CHROMA_VCOEF_BUF0,
 		      ISP26_SCALER_PRE_CHROMA_VCOEF_BUF0 + 0x20c),
 	ISP_CFG_RANGE(ISP_STORE_PRE_CAP_BASE + ISP_STORE_PARAM,
-		      ISP_STORE_PRE_CAP_BASE + ISP_STORE_SLICE_V_PITCH),
+		      ISP_STORE_PRE_CAP_BASE + ISP_STORE_SHADOW_CLR),
+};
+
+static const u32 ums512_intc_bases[SPRD_ISP_NUM_CONTEXTS] = {
+	ISP_P0_INT_BASE,
+	ISP_P1_INT_BASE,
+	ISP_C0_INT_BASE,
+	ISP_C1_INT_BASE,
 };
 
 static void ums512_isp_init_regs(struct sprd_isp *isp)
 {
 	u32 val;
+	int i;
 
 	sprd_isp_hw_init_common(isp, ums512_isp_cfg_map,
 				ARRAY_SIZE(ums512_isp_cfg_map));
@@ -73,7 +81,38 @@ static void ums512_isp_init_regs(struct sprd_isp *isp)
 	val &= ~ISP_AXI_STOP;
 	writel(val, isp->base + ISP_AXI_ITI2AXIM_CTRL);
 
-	writel(ISP26_INT_ALL_DONE_DEFAULT, isp->base + ISP_INT_ALL_DONE_CTRL);
+	/*
+	 * ISP2.6 requires pixel-ready bypass in CFG_PARAMETER, arbiter
+	 * common endian, and CH0 shadow control enabled for CFG operation.
+	 */
+	val = readl(isp->base + ISP_CFG_PARAMETER);
+	val |= ISP_BP_PRE0_PIXEL_RDY | ISP_BP_PRE1_PIXEL_RDY |
+	       ISP_BP_CAP0_PIXEL_RDY | ISP_BP_CAP1_PIXEL_RDY;
+	writel(val, isp->base + ISP_CFG_PARAMETER);
+
+	val = readl(isp->base + ISP_ARBITER_ENDIAN_COMM);
+	writel(val | BIT(0), isp->base + ISP_ARBITER_ENDIAN_COMM);
+
+	val = readl(isp->base + ISP_COMMON_SHADOW_CTRL_CH0);
+	val = (val | BIT(16)) & ~BIT(21);
+	writel(val, isp->base + ISP_COMMON_SHADOW_CTRL_CH0);
+
+	val = readl(isp->base + ISP_BLOCK_MODE);
+	writel(val & ~0xfU, isp->base + ISP_BLOCK_MODE);
+
+	for (i = 0; i < ARRAY_SIZE(ums512_intc_bases); i++)
+		writel(ISP26_INT_ALL_DONE_DEFAULT,
+		       isp->base + ums512_intc_bases[i] + ISP_INT_ALL_DONE_CTRL);
+
+	/* Default ISP2.6 pipeline timing & dispatch parameters. */
+	writel(0x40000, isp->base + ISP_BWU_PARAM);
+	writel(0x253c, isp->base + ISP_DISPATCH_DLY);
+	writel(0x280001c, isp->base + ISP_DISPATCH_LINE_DLY1);
+	writel(0x64043c, isp->base + ISP_DISPATCH_PIPE_BUF_CTRL_CH0);
+	writel(0x144, isp->base + ISP_YDELAY_STEP);
+	writel(0x4040, isp->base + ISP_YUV_SCALER_PRE_CAP_BASE + ISP_YUV_SCALER_HBLANK);
+	writel(0xff, isp->base + ISP_YUV_SCALER_PRE_CAP_BASE + ISP_YUV_SCALER_RES);
+	writel(1, isp->base + ISP_YUV_SCALER_PRE_CAP_BASE + ISP_YUV_SCALER_DEBUG);
 
 	/* ISP2.6 uses LTM + HIST2 (plus YNR 0x3); there is no GTM_GLB_CTRL. */
 	writel(0x3, isp->base + ISP_YNR_CONTRL0);
@@ -84,6 +123,29 @@ static void ums512_isp_init_regs(struct sprd_isp *isp)
 	writel(BIT(0), isp->base + ISP26_LTM_MAP_RGB_PARAM0);
 	writel(BIT(0), isp->base + ISP26_LTM_HIST_YUV_PARAM);
 	writel(BIT(0), isp->base + ISP26_LTM_MAP_YUV_PARAM0);
+}
+
+static int ums512_isp_set_formats(struct sprd_isp *isp, int ctx_id)
+{
+	struct sprd_isp_ctx *ctx = &isp->context[ctx_id];
+	void __iomem *store_base = ctx->cfg_base + ISP_STORE_PRE_CAP_BASE;
+	u32 val;
+	int ret;
+
+	ret = sprd_isp_hw_set_formats(isp, ctx_id);
+	if (ret)
+		return ret;
+
+	val = FIELD_PREP(ISP_THUMB_PATH_SEL, ISP_SCL_PATH_DISABLE) |
+	      FIELD_PREP(ISP_VID_PATH_SEL, ISP_SCL_PATH_DISABLE) |
+	      FIELD_PREP(ISP_PRE_CAP_PATH_SEL, ISP_SCL_PATH_NORMAL);
+	writel(val, ctx->cfg_base + ISP_COMMON_SCL_PATH_SEL);
+
+	writel(BIT(2), store_base + ISP_STORE_READ_CTRL);
+	writel(BIT(1), store_base + ISP_STORE_SHADOW_CLR_SEL);
+	writel(BIT(0), store_base + ISP_STORE_SHADOW_CLR);
+
+	return 0;
 }
 
 static void ums512_isp_config_scaler(struct sprd_isp_ctx *ctx)
@@ -149,7 +211,7 @@ const struct sprd_isp_hardware ums512_isp_hw = {
 	},
 
 	.init_regs = ums512_isp_init_regs,
-	.set_formats = sprd_isp_hw_set_formats,
+	.set_formats = ums512_isp_set_formats,
 	.start_slice = ums512_isp_start_slice,
 	.stop = sprd_isp_hw_stop,
 	.handle_irq = sprd_isp_hw_handle_irq,

@@ -198,6 +198,10 @@ static int sprd_isp_ctx_register(struct sprd_isp *isp, int ctx_id)
 	if (!ctx->cfg_base)
 		return -ENOMEM;
 
+	if (!IS_ALIGNED(ctx->cfg_dma_addr, SPRD_ISP_REG_SIZE))
+		dev_warn(isp->dev, "ctx%d cfg_dma_addr %pad not 0x%x aligned\n",
+			 ctx_id, &ctx->cfg_dma_addr, SPRD_ISP_REG_SIZE);
+
 	v4l2_subdev_init(sd, &sprd_isp_subdev_ops);
 	sd->entity.function = MEDIA_ENT_F_PROC_VIDEO_ISP;
 	sd->owner = THIS_MODULE;
@@ -325,7 +329,7 @@ static int sprd_isp_probe(struct platform_device *pdev)
 	}
 
 	for (i = 0; i < SPRD_ISP_NUM_IRQS; i++) {
-		char name[32];
+		const char *name;
 
 		isp->irq[i] = platform_get_irq(pdev, i);
 		if (isp->irq[i] <= 0) {
@@ -333,7 +337,11 @@ static int sprd_isp_probe(struct platform_device *pdev)
 			goto err_disable_clk;
 		}
 
-		snprintf(name, sizeof(name), "sprd-isp-ch%d", i);
+		name = devm_kasprintf(&pdev->dev, GFP_KERNEL, "sprd-isp-ch%d", i);
+		if (!name) {
+			ret = -ENOMEM;
+			goto err_disable_clk;
+		}
 
 		ret = devm_request_irq(&pdev->dev, isp->irq[i],
 				       isp->hw->handle_irq,
