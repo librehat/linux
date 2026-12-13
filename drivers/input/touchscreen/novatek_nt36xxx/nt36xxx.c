@@ -1660,19 +1660,17 @@ void nvt_print_info(void)
 		ts->print_info_cnt_release++;
 
 #if PROXIMITY_FUNCTION
-		input_info(true, &ts->client->dev,
-				"tc:%d ver:%02d%02d%02d%02d mode:%04X noise:%d lp:%d ed:%d// #%d %d\n",
-				ts->touch_count, ts->fw_ver_bin[0], ts->fw_ver_bin[1],
-				ts->fw_ver_bin[2], ts->fw_ver_bin[3],
-				ts->sec_function, ts->noise_mode, ts->aot_enable, ts->ear_detect_enable,
-				ts->print_info_cnt_open, ts->print_info_cnt_release);
+		NVT_DBG("tc:%d ver:%02d%02d%02d%02d mode:%04X noise:%d lp:%d ed:%d// #%d %d\n",
+			ts->touch_count, ts->fw_ver_bin[0], ts->fw_ver_bin[1],
+			ts->fw_ver_bin[2], ts->fw_ver_bin[3],
+			ts->sec_function, ts->noise_mode, ts->aot_enable, ts->ear_detect_enable,
+			ts->print_info_cnt_open, ts->print_info_cnt_release);
 #else
-		input_info(true, &ts->client->dev,
-				"tc:%d ver:%02d%02d%02d%02d mode:%04X noise:%d lp:%d// #%d %d\n",
-				ts->touch_count, ts->fw_ver_bin[0], ts->fw_ver_bin[1],
-				ts->fw_ver_bin[2], ts->fw_ver_bin[3],
-				ts->sec_function, ts->noise_mode, ts->aot_enable,
-				ts->print_info_cnt_open, ts->print_info_cnt_release);
+		NVT_DBG("tc:%d ver:%02d%02d%02d%02d mode:%04X noise:%d lp:%d// #%d %d\n",
+			ts->touch_count, ts->fw_ver_bin[0], ts->fw_ver_bin[1],
+			ts->fw_ver_bin[2], ts->fw_ver_bin[3],
+			ts->sec_function, ts->noise_mode, ts->aot_enable,
+			ts->print_info_cnt_open, ts->print_info_cnt_release);
 #endif
 
 }
@@ -1760,16 +1758,14 @@ static void nvt_ts_print_coord(struct nvt_ts_data *ts)
 //			ts->all_finger_count++;
 
 #if !defined(CONFIG_SAMSUNG_PRODUCT_SHIP)
-			input_info(true, &ts->client->dev,
-				"[P] tId:%d.%d x:%d y:%d p:%d mj:%d major:%d minor:%d loc:%s tc:%d type:%X\n",
+			NVT_DBG("[P] tId:%d.%d x:%d y:%d p:%d mj:%d major:%d minor:%d loc:%s tc:%d type:%X\n",
 				i, (ts->input_dev->mt->trkid - 1) & TRKID_MAX,
 				ts->coords[i].x, ts->coords[i].y,
 				ts->coords[i].palm, ts->coords[i].metal_jig,
 				ts->coords[i].w_major, ts->coords[i].w_minor,
 				location, ts->touch_count, ts->coords[i].status);
 #else
-			input_info(true, &ts->client->dev,
-				"[P] tId:%d.%d p:%d mj:%d major:%d minor:%d loc:%s tc:%d type:%X\n",
+			NVT_DBG("[P] tId:%d.%d p:%d mj:%d major:%d minor:%d loc:%s tc:%d type:%X\n",
 				i, (ts->input_dev->mt->trkid - 1) & TRKID_MAX,
 				ts->coords[i].palm, ts->coords[i].metal_jig,
 				ts->coords[i].w_major, ts->coords[i].w_minor, location, ts->touch_count,
@@ -1789,13 +1785,13 @@ static void nvt_ts_print_coord(struct nvt_ts_data *ts)
 //				ts->print_info_cnt_release = 0;
 
 #if !defined(CONFIG_SAMSUNG_PRODUCT_SHIP)
-			input_info(true, &ts->client->dev, "[R] tId:%d loc:%s dd:%d,%d mc:%d tc:%d lx:%d ly:%d\n",
+			NVT_DBG("[R] tId:%d loc:%s dd:%d,%d mc:%d tc:%d lx:%d ly:%d\n",
 				i, location, ts->coords[i].p_x - ts->coords[i].x,
 				ts->coords[i].p_y - ts->coords[i].y,
 				ts->coords[i].move_count, ts->touch_count,
 				ts->coords[i].x, ts->coords[i].y);
 #else
-			input_info(true, &ts->client->dev, "[R] tId:%d loc:%s dd:%d,%d mc:%d tc:%d\n",
+			NVT_DBG("[R] tId:%d loc:%s dd:%d,%d mc:%d tc:%d\n",
 				i, location, ts->coords[i].p_x - ts->coords[i].x,
 				ts->coords[i].p_y - ts->coords[i].y,
 				ts->coords[i].move_count, ts->touch_count);
@@ -1804,15 +1800,13 @@ static void nvt_ts_print_coord(struct nvt_ts_data *ts)
 		} else if (ts->coords[i].press) {
 			if (ts->coords[i].p_status && (ts->coords[i].status != ts->coords[i].p_status)) {
 #if !defined(CONFIG_SAMSUNG_PRODUCT_SHIP)
-				input_info(true, &ts->client->dev,
-					"[C] tId:%d x:%d y:%d p:%d mj:%d major:%d minor:%d tc:%d type:%X\n",
+				NVT_DBG("[C] tId:%d x:%d y:%d p:%d mj:%d major:%d minor:%d tc:%d type:%X\n",
 					i, ts->coords[i].x, ts->coords[i].y,
 					ts->coords[i].palm, ts->coords[i].metal_jig,
 					ts->coords[i].w_major, ts->coords[i].w_minor,
 					ts->touch_count, ts->coords[i].status);
 #else
-				input_info(true, &ts->client->dev,
-					"[C] tId:%d p:%d mj:%d major:%d minor:%d tc:%d type:%X\n",
+				NVT_DBG("[C] tId:%d p:%d mj:%d major:%d minor:%d tc:%d type:%X\n",
 					i, ts->coords[i].palm, ts->coords[i].metal_jig,
 					ts->coords[i].w_major, ts->coords[i].w_minor,
 					ts->touch_count, ts->coords[i].status);
