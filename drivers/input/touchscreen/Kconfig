@@ -1427,6 +1427,19 @@ config TOUCHSCREEN_HIMAX_HX83102E_SPI
 	  To compile this driver as a module, choose M here: the
 	  module will be called himax_hx83102e_spi.
 
+config TOUCHSCREEN_FOCALTECH_FT8201AB_SPI
+	tristate "FocalTech FT8201AB SPI zero-flash touchscreen"
+	depends on SPI_MASTER
+	help
+	  Say Y here to enable support for FocalTech FT8201AB SPI zero-flash
+	  TDDI touchscreens, such as the BOE panel variant used on some
+	  Samsung Galaxy Tab A8 (SM-X200/SM-X205) units.
+
+	  If unsure, say N.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called focaltech_ft8201ab_spi.
+
 source "drivers/input/touchscreen/novatek_nt36xxx/Kconfig"
 
 endif
