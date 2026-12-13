@@ -25,6 +25,7 @@
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 #include <linux/topology.h>
 
 /* AON APB registers */
@@ -119,6 +120,8 @@
 #define CPUDVFS_MPLL_RELOCK_PD_EN	(BIT(0) | BIT(1))
 
 #define UMS512_TRANSITION_LATENCY_NS	50000
+#define UMS512_LIT_TRANSITION_DELAY_US	1000
+#define UMS512_BIG_TRANSITION_DELAY_US	4000
 #define UMS512_DEFAULT_MOD_CLK_KHZ	128000
 #define UMS512_HW_I2C_WAIT_US		50
 
@@ -202,7 +205,8 @@ struct ums512_cpudvfs {
 	u8 lit_bin;
 	u8 big_bin;
 
-	struct mutex lock[2];
+	raw_spinlock_t lit_lock;
+	struct mutex big_lock;
 };
 
 static const struct ums512_opp t618_lit_bin1[UMS512_LIT_OPPS] = {
@@ -825,7 +829,8 @@ static int ums512_cpufreq_target_index(struct cpufreq_policy *policy,
 {
 	struct ums512_cpudvfs *dvfs = ums512_dvfs_dev;
 	int cluster = topology_cluster_id(policy->cpu);
-	u32 reg, hw_idx = index + 1;
+	u32 hw_idx = index + 1;
+	unsigned long flags;
 	bool lock_i2c;
 
 	if (!dvfs || cluster < 0 || cluster > 1)
@@ -834,24 +839,51 @@ static int ums512_cpufreq_target_index(struct cpufreq_policy *policy,
 	if (index >= dvfs->n_opps[cluster])
 		return -EINVAL;
 
-	reg = cluster ? CPUDVFS_BIG_WORK_IDX : CPUDVFS_LIT_WORK_IDX;
-	lock_i2c = (cluster == 1 && dvfs->i2c_adap);
+	if (cluster == 0) {
+		raw_spin_lock_irqsave(&dvfs->lit_lock, flags);
+		ums512_cpudvfs_bits_update(dvfs, CPUDVFS_LIT_WORK_IDX,
+					   CPUDVFS_WORK_IDX_MASK, hw_idx);
+		raw_spin_unlock_irqrestore(&dvfs->lit_lock, flags);
+		return 0;
+	}
 
-	mutex_lock(&dvfs->lock[cluster]);
+	lock_i2c = (dvfs->i2c_adap != NULL);
+
+	mutex_lock(&dvfs->big_lock);
 
 	if (lock_i2c)
 		i2c_lock_bus(dvfs->i2c_adap, I2C_LOCK_ROOT_ADAPTER);
 
-	ums512_cpudvfs_bits_update(dvfs, reg, CPUDVFS_WORK_IDX_MASK, hw_idx);
+	ums512_cpudvfs_bits_update(dvfs, CPUDVFS_BIG_WORK_IDX,
+				   CPUDVFS_WORK_IDX_MASK, hw_idx);
 
 	if (lock_i2c) {
 		udelay(UMS512_HW_I2C_WAIT_US);
 		i2c_unlock_bus(dvfs->i2c_adap, I2C_LOCK_ROOT_ADAPTER);
 	}
 
-	mutex_unlock(&dvfs->lock[cluster]);
+	mutex_unlock(&dvfs->big_lock);
 
 	return 0;
+}
+
+static unsigned int ums512_cpufreq_fast_switch(struct cpufreq_policy *policy,
+					       unsigned int target_freq)
+{
+	struct ums512_cpudvfs *dvfs = policy->driver_data;
+	int index;
+	unsigned long flags;
+
+	index = cpufreq_table_find_index_l(policy, target_freq, false);
+	if (!dvfs || index < 0 || index >= dvfs->n_opps[0])
+		return 0;
+
+	raw_spin_lock_irqsave(&dvfs->lit_lock, flags);
+	ums512_cpudvfs_bits_update(dvfs, CPUDVFS_LIT_WORK_IDX,
+				   CPUDVFS_WORK_IDX_MASK, index + 1);
+	raw_spin_unlock_irqrestore(&dvfs->lit_lock, flags);
+
+	return policy->freq_table[index].frequency;
 }
 
 static int ums512_cpufreq_init(struct cpufreq_policy *policy)
@@ -896,8 +928,11 @@ static int ums512_cpufreq_init(struct cpufreq_policy *policy)
 
 	policy->freq_table = freq_table;
 	policy->cpuinfo.transition_latency = UMS512_TRANSITION_LATENCY_NS;
+	policy->transition_delay_us = cluster ? UMS512_BIG_TRANSITION_DELAY_US :
+						UMS512_LIT_TRANSITION_DELAY_US;
 	policy->suspend_freq = freq_table[0].frequency;
 	policy->dvfs_possible_from_any_cpu = true;
+	policy->fast_switch_possible = (cluster == 0);
 	policy->driver_data = dvfs;
 
 	ret = ums512_enable_cluster_dvfs(dvfs, cluster);
@@ -945,6 +980,7 @@ static struct cpufreq_driver ums512_cpufreq_driver = {
 	.offline	= ums512_cpufreq_offline,
 	.verify		= cpufreq_generic_frequency_table_verify,
 	.target_index	= ums512_cpufreq_target_index,
+	.fast_switch	= ums512_cpufreq_fast_switch,
 	.get		= ums512_cpufreq_get,
 	.register_em	= cpufreq_register_em_with_opp,
 	.suspend	= cpufreq_generic_suspend,
@@ -1058,8 +1094,8 @@ static int ums512_cpudvfs_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	dvfs->dev = dev;
-	mutex_init(&dvfs->lock[0]);
-	mutex_init(&dvfs->lock[1]);
+	raw_spin_lock_init(&dvfs->lit_lock);
+	mutex_init(&dvfs->big_lock);
 
 	dvfs->base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(dvfs->base))
