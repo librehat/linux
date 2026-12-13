@@ -16,6 +16,7 @@
 #include <linux/of_iommu.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/regmap.h>
 #include <linux/slab.h>
 
@@ -275,6 +276,22 @@ static void sprd_iommu_domain_free(struct iommu_domain *domain)
 	kfree(dom);
 }
 
+static void sprd_iommu_hw_init(struct sprd_iommu_device *sdev,
+			       struct sprd_iommu_domain *dom)
+{
+	/*
+	 * One sprd IOMMU serves one client device only, disabled it before
+	 * configure mapping table to avoid access conflict in case other
+	 * mapping table is stored in.
+	 */
+	sprd_iommu_hw_en(sdev, false);
+	sprd_iommu_first_ppn(dom);
+	sprd_iommu_first_vpn(dom);
+	sprd_iommu_vpn_range(dom);
+	sprd_iommu_default_ppn(sdev);
+	sprd_iommu_hw_en(sdev, true);
+}
+
 static int sprd_iommu_attach_device(struct iommu_domain *domain,
 				    struct device *dev,
 				    struct iommu_domain *old)
@@ -294,18 +311,7 @@ static int sprd_iommu_attach_device(struct iommu_domain *domain,
 	}
 
 	sdev->dom = dom;
-
-	/*
-	 * One sprd IOMMU serves one client device only, disabled it before
-	 * configure mapping table to avoid access conflict in case other
-	 * mapping table is stored in.
-	 */
-	sprd_iommu_hw_en(sdev, false);
-	sprd_iommu_first_ppn(dom);
-	sprd_iommu_first_vpn(dom);
-	sprd_iommu_vpn_range(dom);
-	sprd_iommu_default_ppn(sdev);
-	sprd_iommu_hw_en(sdev, true);
+	sprd_iommu_hw_init(sdev, dom);
 
 	return 0;
 }
@@ -570,9 +576,46 @@ static void sprd_iommu_remove(struct platform_device *pdev)
 	iommu_device_sysfs_remove(&sdev->iommu);
 }
 
+static int sprd_iommu_suspend(struct device *dev)
+{
+	struct sprd_iommu_device *sdev = dev_get_drvdata(dev);
+
+	if (sdev->dom)
+		sprd_iommu_hw_en(sdev, false);
+
+	sprd_iommu_clk_disable(sdev);
+
+	return 0;
+}
+
+static int sprd_iommu_resume(struct device *dev)
+{
+	struct sprd_iommu_device *sdev = dev_get_drvdata(dev);
+	int ret;
+
+	if (sdev->eb) {
+		ret = clk_prepare_enable(sdev->eb);
+		if (ret) {
+			dev_err(dev, "Failed to enable clock on resume: %d\n", ret);
+			return ret;
+		}
+	}
+
+	if (sdev->dom) {
+		sprd_iommu_hw_init(sdev, sdev->dom);
+		sprd_iommu_sync_map(&sdev->dom->domain, 0, 0);
+	}
+
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(sprd_iommu_pm_ops,
+				sprd_iommu_suspend, sprd_iommu_resume);
+
 static struct platform_driver sprd_iommu_driver = {
 	.driver	= {
 		.name		= "sprd-iommu",
+		.pm		= pm_sleep_ptr(&sprd_iommu_pm_ops),
 		.of_match_table	= sprd_iommu_of_match,
 		.suppress_bind_attrs = true,
 	},
