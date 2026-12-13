@@ -515,7 +515,10 @@
 	};
 };
 
-/* Touchscreens on SPI2 (0x70a00000): Himax HX83102E (CS 0) & Novatek NT36523B (CS 1) */
+/*
+ * Touchscreens on SPI2 (0x70a00000): Himax HX83102E (CS 0),
+ * Novatek NT36523B (CS 1) & FocalTech FT8201AB (CS 2)
+ */
 &spi2 {
 	status = "okay";
 
@@ -544,6 +547,17 @@
 		novatek,reset-gpio = <&ap_gpio 145 GPIO_ACTIVE_HIGH>;
 		novatek,irq-gpio = <&eic_async 0 IRQ_TYPE_EDGE_RISING>;
 		novatek,fw_name = "nt36523b_qc_inx_fw.bin";
+	};
+
+	touchscreen@2 {
+		compatible = "focaltech,ft8201ab-spi";
+		reg = <2>;
+		spi-max-frequency = <6000000>;
+		interrupt-parent = <&eic_async>;
+		interrupts = <0 IRQ_TYPE_EDGE_FALLING>;
+		reset-gpios = <&ap_gpio 145 GPIO_ACTIVE_LOW>;
+		touchscreen-size-x = <1200>;
+		touchscreen-size-y = <1920>;
 	};
 };
 
