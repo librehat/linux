@@ -449,6 +449,8 @@ static int sprd_isp_runtime_resume(struct device *dev)
 static const struct dev_pm_ops sprd_isp_pm_ops = {
 	SET_RUNTIME_PM_OPS(sprd_isp_runtime_suspend,
 			   sprd_isp_runtime_resume, NULL)
+	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
+				pm_runtime_force_resume)
 };
 
 static const struct of_device_id sprd_isp_of_match[] = {
