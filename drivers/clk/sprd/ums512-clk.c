@@ -1913,10 +1913,17 @@ static struct clk_hw_onecell_data ums512_mm_clk_hws = {
 	.num	= CLK_MM_CLK_NUM,
 };
 
+static const u32 ums512_mm_clk_save_regs[] = {
+	0x20, 0x24, 0x28, 0x2c, 0x30, 0x34, 0x38, 0x3c,
+	0x40, 0x44, 0x48, 0x4c, 0x50, 0x54,
+};
+
 static struct sprd_clk_desc ums512_mm_clk_desc = {
 	.clk_clks	= ums512_mm_clk,
 	.num_clk_clks	= ARRAY_SIZE(ums512_mm_clk),
 	.hw_clks	= &ums512_mm_clk_hws,
+	.save_regs	= ums512_mm_clk_save_regs,
+	.num_save_regs	= ARRAY_SIZE(ums512_mm_clk_save_regs),
 };
 
 /* mm gate clocks */
@@ -2044,12 +2051,18 @@ static struct sprd_reset_map ums512_mm_ahb_resets[] = {
 	[RESET_MM_AHB_FD_SOFT_RST_MASK]		= { 0x0004, BIT(27), 0x1000 },
 };
 
+static const u32 ums512_mm_gate_clk_save_regs[] = {
+	0x00, 0x08,
+};
+
 static struct sprd_clk_desc ums512_mm_gate_clk_desc = {
 	.clk_clks	= ums512_mm_gate_clk,
 	.num_clk_clks	= ARRAY_SIZE(ums512_mm_gate_clk),
 	.hw_clks	= &ums512_mm_gate_clk_hws,
 	.resets		= ums512_mm_ahb_resets,
 	.num_resets	= ARRAY_SIZE(ums512_mm_ahb_resets),
+	.save_regs	= ums512_mm_gate_clk_save_regs,
+	.num_save_regs	= ARRAY_SIZE(ums512_mm_gate_clk_save_regs),
 };
 
 /* ap apb gates */
