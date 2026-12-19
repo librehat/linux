@@ -85,6 +85,22 @@ properties:
   ti,ibatcomp-clamp-microvolt:
     description: max. charging voltage adjustment due to expected voltage drop on in-series resistor
 
+  input-current-limit-microamp:
+    minimum: 100000
+    maximum: 3250000
+    description: maximum input current limit (in uA)
+
+  input-voltage-limit-microvolt:
+    minimum: 3900000
+    maximum: 15300000
+    description: default input voltage DPM limit (in uV)
+
+  usb-otg-vbus:
+    type: object
+    $ref: /schemas/regulator/regulator.yaml#
+    unevaluatedProperties: false
+    description: OTG 5V boost VBUS regulator
+
 required:
   - compatible
   - reg
