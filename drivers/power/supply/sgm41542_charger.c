@@ -1529,6 +1529,10 @@ static enum power_supply_property sgm4154x_power_supply_props[] = {
 	POWER_SUPPLY_PROP_PRESENT
 };
 
+static char *sgm4154x_supplied_to[] = {
+	"sc27xx-fgu",
+};
+
 static struct power_supply_desc sgm4154x_power_supply_desc = {
 	.name = "sgm4154x-charger",
 	.type = POWER_SUPPLY_TYPE_USB,
@@ -1666,8 +1670,13 @@ static int sgm4154x_probe(struct i2c_client *client)
 		return ret;
 
 	ret = sgm4154x_hw_chipid_detect(sgm);
-	if (ret)
+	if (ret) {
+		if (ret == -EIO || ret == -ENXIO) {
+			dev_dbg(dev, "No SGM4154x charger found (%d)\n", ret);
+			return -ENODEV;
+		}
 		return dev_err_probe(dev, ret, "Unable to read HW ID\n");
+	}
 
 	devm_device_init_wakeup(dev);
 
@@ -1683,6 +1692,8 @@ static int sgm4154x_probe(struct i2c_client *client)
 
 	psy_cfg.drv_data = sgm;
 	psy_cfg.fwnode = dev_fwnode(dev);
+	psy_cfg.supplied_to = sgm4154x_supplied_to;
+	psy_cfg.num_supplicants = ARRAY_SIZE(sgm4154x_supplied_to);
 
 	sgm->charger = devm_power_supply_register(sgm->dev,
 						  &sgm4154x_power_supply_desc,
