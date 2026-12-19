@@ -5,12 +5,15 @@
  * Copyright (C) 2015 Intel Corporation
  */
 
+#include <linux/devm-helpers.h>
 #include <linux/module.h>
 #include <linux/i2c.h>
 #include <linux/power_supply.h>
 #include <linux/power/bq25890_charger.h>
 #include <linux/regmap.h>
 #include <linux/regulator/driver.h>
+#include <linux/spinlock.h>
+#include <linux/string.h>
 #include <linux/types.h>
 #include <linux/gpio/consumer.h>
 #include <linux/interrupt.h>
@@ -21,8 +24,10 @@
 #include <linux/of.h>
 
 #define BQ25890_MANUFACTURER		"Texas Instruments"
+#define SY6970_MANUFACTURER		"Silergy"
 #define BQ25890_IRQ_PIN			"bq25890_irq"
 
+#define SY6970_ID			1
 #define BQ25890_ID			3
 #define BQ25895_ID			7
 #define BQ25896_ID			0
@@ -31,11 +36,70 @@
 #define PUMP_EXPRESS_MAX_TRIES		6
 #define PUMP_EXPRESS_VBUS_MARGIN_uV	1000000
 
+#define BQ25890_DEFAULT_INPUT_CUR	500000
+#define BQ25890_IINLIM_MIN_UA		100000
+#define BQ25890_IINLIM_MAX_UA		3250000
+#define BQ25890_VINDPM_MIN_UV		3900000
+#define BQ25890_VINDPM_MAX_UV		15300000
+#define BQ25890_VINDPM_DEF_UV		4500000
+#define BQ25890_VINDPM_OFFSET_UV	2600000
+#define BQ25890_VINDPM_STEP_UV		100000
+
+#define BQ25890_VBUS_STAT_SDP		1
+#define BQ25890_VBUS_STAT_CDP		2
+#define BQ25890_VBUS_STAT_DCP		3
+#define BQ25890_VBUS_STAT_NON_STANDARD	6
+#define BQ25890_VBUS_STAT_OTG		7
+
+#define BQ25890_POLL_INTERVAL_MS	15000
+#define BQ25890_SETTLE_POLL_MS		500
+#define BQ25890_SETTLE_MAX_RETRIES	4
+#define BQ25890_WDT_PET_INTERVAL_MS	5000
+#define BQ25890_5V_ICHG_MAX_UA		2000000
+#define BQ25890_RP_DEF_FALLBACK_UA	1500000
+#define BQ25890_HV_VBUS_THRESH_UV	7500000
+#define BQ25890_HV_VINDPM_DROP_UV	700000
+#define BQ25890_SUSPEND_ICHG_MAX_UA	1500000
+#define BQ25890_SUSPEND_HV_IINDPM_UA	1000000
+#define BQ25890_SUSPEND_LV_IINDPM_UA	1500000
+#define BQ25890_UNKNOWN_TEMP_ICHG_UA	1500000
+#define BQ25890_UNKNOWN_TEMP_HV_ILIM_UA	1000000
+
+/* Software JEITA thresholds in tenths of degC with 3 degC hysteresis */
+#define BQ25890_TEMP_VALID_MIN_DC	(-300)
+#define BQ25890_TEMP_VALID_MAX_DC	850
+#define BQ25890_TEMP_COLD_ENTER_DC	0
+#define BQ25890_TEMP_COLD_EXIT_DC	30
+#define BQ25890_TEMP_VCOOL_ENTER_DC	50
+#define BQ25890_TEMP_VCOOL_EXIT_DC	80
+#define BQ25890_TEMP_COOL_ENTER_DC	120
+#define BQ25890_TEMP_COOL_EXIT_DC	150
+#define BQ25890_TEMP_WARM_ENTER_DC	450
+#define BQ25890_TEMP_WARM_EXIT_DC	420
+#define BQ25890_TEMP_HOT_ENTER_DC	500
+#define BQ25890_TEMP_HOT_EXIT_DC	470
+
+#define BQ25890_JEITA_VCOOL_ICHG_UA	540000
+#define BQ25890_JEITA_COOL_ICHG_UA	1500000
+#define BQ25890_JEITA_WARM_ICHG_UA	1500000
+#define BQ25890_JEITA_DERATE_VREG_UV	4208000
+
+enum bq25890_jeita_zone {
+	BQ25890_JEITA_UNKNOWN = 0,
+	BQ25890_JEITA_COLD,
+	BQ25890_JEITA_VERY_COOL,
+	BQ25890_JEITA_COOL,
+	BQ25890_JEITA_NORMAL,
+	BQ25890_JEITA_WARM,
+	BQ25890_JEITA_HOT,
+};
+
 enum bq25890_chip_version {
 	BQ25890,
 	BQ25892,
 	BQ25895,
 	BQ25896,
+	SY6970,
 };
 
 static const char *const bq25890_chip_name[] = {
@@ -43,6 +107,7 @@ static const char *const bq25890_chip_name[] = {
 	"BQ25892",
 	"BQ25895",
 	"BQ25896",
+	"SY6970",
 };
 
 enum bq25890_fields {
@@ -91,6 +156,8 @@ struct bq25890_init_data {
 	u8 treg;	/* thermal regulation threshold */
 	u8 rbatcomp;	/* IBAT sense resistor value    */
 	u8 vclamp;	/* IBAT compensation voltage limit */
+	u32 ilim;	/* input current limit (uA)	*/
+	u32 vlim;	/* default VINDPM limit (uV)	*/
 };
 
 struct bq25890_state {
@@ -102,6 +169,9 @@ struct bq25890_state {
 	u8 boost_fault;
 	u8 bat_fault;
 	u8 ntc_fault;
+	u8 vbus_gd;
+	u8 vbus_stat;
+	u8 otg;
 };
 
 struct bq25890_device {
@@ -125,11 +195,37 @@ struct bq25890_device {
 	bool skip_reset;
 	bool read_back_init_data;
 	bool force_hiz;
+	bool policy_enabled;
+	bool suspended;
+	bool watchdog_enable;
 	u32 pump_express_vbus_max;
 	u32 iinlim_percentage;
 	enum bq25890_chip_version chip_version;
 	struct bq25890_init_data init_data;
 	struct bq25890_state state;
+
+	struct workqueue_struct *monitor_wq;
+	struct delayed_work wdt_work;
+	struct delayed_work policy_work;
+	struct notifier_block psy_nb;
+	spinlock_t psy_name_lock;
+	char tcpm_psy_name[64];
+	char bat_psy_name[64];
+	enum bq25890_jeita_zone jeita_zone;
+	int user_ilim;
+	int user_ichg;
+	int user_vreg;
+	int active_ilim_cap;
+	int active_ichg_cap;
+	int active_vreg_cap;
+	int last_src_uv;
+	int last_ilim;
+	int last_ichg;
+	bool reported_online;
+	bool reported_vbus_gd;
+	u8 reported_chrg_status;
+	u8 reported_faults;
+	u8 settle_retries;
 
 	struct mutex lock; /* protect state data */
 };
@@ -164,7 +260,11 @@ static const struct regmap_config bq25890_regmap_config = {
 	.val_bits = 8,
 
 	.max_register = 0x14,
-	.cache_type = REGCACHE_MAPLE,
+	/*
+	 * Disable regmap caching so self-clearing write-1 bits such as
+	 * F_WD_RST in Reg 0x03 are always issued on the bus.
+	 */
+	.cache_type = REGCACHE_NONE,
 
 	.wr_table = &bq25890_writeable_regs,
 	.volatile_table = &bq25890_volatile_regs,
@@ -464,6 +564,128 @@ static int bq25890_get_vbus_voltage(struct bq25890_device *bq)
 	return bq25890_find_val(ret, TBL_VBUSV);
 }
 
+static int bq25890_set_vindpm(struct bq25890_device *bq, int uv)
+{
+	int ret;
+	u8 reg_val;
+
+	uv = clamp(uv, BQ25890_VINDPM_MIN_UV, BQ25890_VINDPM_MAX_UV);
+	ret = bq25890_field_write(bq, F_FORCE_VINDPM, 1);
+	if (ret < 0)
+		return ret;
+
+	reg_val = clamp((uv - BQ25890_VINDPM_OFFSET_UV) / BQ25890_VINDPM_STEP_UV,
+			13, 127);
+	return bq25890_field_write(bq, F_VINDPM, reg_val);
+}
+
+static int bq25890_get_vindpm(struct bq25890_device *bq)
+{
+	int ret;
+
+	ret = bq25890_field_read(bq, F_VINDPM);
+	if (ret < 0)
+		return ret;
+
+	return BQ25890_VINDPM_OFFSET_UV + ret * BQ25890_VINDPM_STEP_UV;
+}
+
+static int bq25890_watchdog_reset(struct bq25890_device *bq)
+{
+	return regmap_field_force_write(bq->rmap_fields[F_WD_RST], 1);
+}
+
+static int bq25890_set_watchdog(struct bq25890_device *bq, bool enable)
+{
+	int ret;
+
+	ret = bq25890_field_write(bq, F_WD, enable ? 1 : 0);
+	if (ret < 0)
+		return ret;
+
+	if (enable) {
+		bq25890_watchdog_reset(bq);
+		if (!bq->watchdog_enable && bq->monitor_wq)
+			queue_delayed_work(bq->monitor_wq, &bq->wdt_work,
+					   msecs_to_jiffies(BQ25890_WDT_PET_INTERVAL_MS));
+		bq->watchdog_enable = true;
+	} else {
+		bq->watchdog_enable = false;
+	}
+
+	return 0;
+}
+
+static const char *bq25890_jeita_zone_name(enum bq25890_jeita_zone zone)
+{
+	switch (zone) {
+	case BQ25890_JEITA_COLD:
+		return "cold";
+	case BQ25890_JEITA_VERY_COOL:
+		return "very-cool";
+	case BQ25890_JEITA_COOL:
+		return "cool";
+	case BQ25890_JEITA_NORMAL:
+		return "normal";
+	case BQ25890_JEITA_WARM:
+		return "warm";
+	case BQ25890_JEITA_HOT:
+		return "hot";
+	case BQ25890_JEITA_UNKNOWN:
+	default:
+		return "unknown";
+	}
+}
+
+static enum bq25890_jeita_zone bq25890_eval_jeita_zone(enum bq25890_jeita_zone prev,
+						       int temp_deci_c)
+{
+	if (temp_deci_c < BQ25890_TEMP_VALID_MIN_DC ||
+	    temp_deci_c > BQ25890_TEMP_VALID_MAX_DC)
+		return BQ25890_JEITA_UNKNOWN;
+
+	if (temp_deci_c < BQ25890_TEMP_COLD_ENTER_DC ||
+	    (prev == BQ25890_JEITA_COLD && temp_deci_c < BQ25890_TEMP_COLD_EXIT_DC))
+		return BQ25890_JEITA_COLD;
+
+	if (temp_deci_c >= BQ25890_TEMP_HOT_ENTER_DC ||
+	    (prev == BQ25890_JEITA_HOT && temp_deci_c > BQ25890_TEMP_HOT_EXIT_DC))
+		return BQ25890_JEITA_HOT;
+
+	if (temp_deci_c >= BQ25890_TEMP_WARM_ENTER_DC ||
+	    ((prev == BQ25890_JEITA_WARM || prev == BQ25890_JEITA_HOT) &&
+	     temp_deci_c > BQ25890_TEMP_WARM_EXIT_DC))
+		return BQ25890_JEITA_WARM;
+
+	if (temp_deci_c < BQ25890_TEMP_VCOOL_ENTER_DC ||
+	    ((prev == BQ25890_JEITA_VERY_COOL || prev == BQ25890_JEITA_COLD) &&
+	     temp_deci_c < BQ25890_TEMP_VCOOL_EXIT_DC))
+		return BQ25890_JEITA_VERY_COOL;
+
+	if (temp_deci_c < BQ25890_TEMP_COOL_ENTER_DC ||
+	    ((prev == BQ25890_JEITA_COOL || prev == BQ25890_JEITA_VERY_COOL ||
+	      prev == BQ25890_JEITA_COLD) &&
+	     temp_deci_c < BQ25890_TEMP_COOL_EXIT_DC))
+		return BQ25890_JEITA_COOL;
+
+	return BQ25890_JEITA_NORMAL;
+}
+
+static int bq25890_bc12_ilim(struct bq25890_device *bq, u8 vbus_stat)
+{
+	switch (vbus_stat) {
+	case BQ25890_VBUS_STAT_SDP:
+		return BQ25890_DEFAULT_INPUT_CUR;
+	case BQ25890_VBUS_STAT_CDP:
+		return 1500000;
+	case BQ25890_VBUS_STAT_DCP:
+	case BQ25890_VBUS_STAT_NON_STANDARD:
+		return min_t(int, bq->init_data.ilim, 2000000);
+	default:
+		return min_t(int, bq->init_data.ilim, BQ25890_RP_DEF_FALLBACK_UA);
+	}
+}
+
 static void bq25890_update_state(struct bq25890_device *bq,
 				 enum power_supply_property psp,
 				 struct bq25890_state *state)
@@ -490,14 +712,18 @@ static int bq25890_power_supply_get_property(struct power_supply *psy,
 					     union power_supply_propval *val)
 {
 	struct bq25890_device *bq = power_supply_get_drvdata(psy);
+	enum bq25890_jeita_zone zone;
 	struct bq25890_state state;
+	bool is_otg, online;
 	int ret;
 
 	bq25890_update_state(bq, psp, &state);
+	is_otg = state.otg || state.vbus_stat == BQ25890_VBUS_STAT_OTG;
+	online = state.online && !state.hiz && !is_otg;
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_STATUS:
-		if (!state.online || state.hiz)
+		if (!online)
 			val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
 		else if (state.chrg_status == STATUS_NOT_CHARGING)
 			val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
@@ -512,7 +738,7 @@ static int bq25890_power_supply_get_property(struct power_supply *psy,
 		break;
 
 	case POWER_SUPPLY_PROP_CHARGE_TYPE:
-		if (!state.online || state.hiz ||
+		if (!online ||
 		    state.chrg_status == STATUS_NOT_CHARGING ||
 		    state.chrg_status == STATUS_TERMINATION_DONE)
 			val->intval = POWER_SUPPLY_CHARGE_TYPE_NONE;
@@ -525,7 +751,8 @@ static int bq25890_power_supply_get_property(struct power_supply *psy,
 		break;
 
 	case POWER_SUPPLY_PROP_MANUFACTURER:
-		val->strval = BQ25890_MANUFACTURER;
+		val->strval = bq->chip_version == SY6970 ?
+			      SY6970_MANUFACTURER : BQ25890_MANUFACTURER;
 		break;
 
 	case POWER_SUPPLY_PROP_MODEL_NAME:
@@ -533,20 +760,48 @@ static int bq25890_power_supply_get_property(struct power_supply *psy,
 		break;
 
 	case POWER_SUPPLY_PROP_ONLINE:
-		val->intval = state.online && !state.hiz;
+		val->intval = online;
+		break;
+
+	case POWER_SUPPLY_PROP_PRESENT:
+		val->intval = state.vbus_gd && !is_otg;
 		break;
 
 	case POWER_SUPPLY_PROP_HEALTH:
-		if (!state.chrg_fault && !state.bat_fault && !state.boost_fault)
-			val->intval = POWER_SUPPLY_HEALTH_GOOD;
-		else if (state.bat_fault)
+		if (state.bat_fault)
 			val->intval = POWER_SUPPLY_HEALTH_OVERVOLTAGE;
 		else if (state.chrg_fault == CHRG_FAULT_TIMER_EXPIRED)
 			val->intval = POWER_SUPPLY_HEALTH_SAFETY_TIMER_EXPIRE;
 		else if (state.chrg_fault == CHRG_FAULT_THERMAL_SHUTDOWN)
 			val->intval = POWER_SUPPLY_HEALTH_OVERHEAT;
-		else
+		else if (state.chrg_fault || state.boost_fault)
 			val->intval = POWER_SUPPLY_HEALTH_UNSPEC_FAILURE;
+		else if (bq->policy_enabled) {
+			scoped_guard(mutex, &bq->lock)
+				zone = bq->jeita_zone;
+			switch (zone) {
+			case BQ25890_JEITA_HOT:
+				val->intval = POWER_SUPPLY_HEALTH_OVERHEAT;
+				break;
+			case BQ25890_JEITA_WARM:
+				val->intval = POWER_SUPPLY_HEALTH_WARM;
+				break;
+			case BQ25890_JEITA_COLD:
+				val->intval = POWER_SUPPLY_HEALTH_COLD;
+				break;
+			case BQ25890_JEITA_VERY_COOL:
+			case BQ25890_JEITA_COOL:
+				val->intval = POWER_SUPPLY_HEALTH_COOL;
+				break;
+			case BQ25890_JEITA_NORMAL:
+			case BQ25890_JEITA_UNKNOWN:
+			default:
+				val->intval = POWER_SUPPLY_HEALTH_GOOD;
+				break;
+			}
+		} else {
+			val->intval = POWER_SUPPLY_HEALTH_GOOD;
+		}
 		break;
 
 	case POWER_SUPPLY_PROP_PRECHARGE_CURRENT:
@@ -555,6 +810,14 @@ static int bq25890_power_supply_get_property(struct power_supply *psy,
 
 	case POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT:
 		val->intval = bq25890_find_val(bq->init_data.iterm, TBL_ITERM);
+		break;
+
+	case POWER_SUPPLY_PROP_INPUT_VOLTAGE_LIMIT:
+		ret = bq25890_get_vindpm(bq);
+		if (ret < 0)
+			return ret;
+
+		val->intval = ret;
 		break;
 
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
@@ -688,30 +951,81 @@ static int bq25890_power_supply_set_property(struct power_supply *psy,
 {
 	struct bq25890_device *bq = power_supply_get_drvdata(psy);
 	struct bq25890_state state;
-	int maxval, ret;
+	int maxval, target, ret;
 	u8 lval;
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
+		if (bq->policy_enabled && val->intval < 0)
+			return -EINVAL;
 		maxval = bq25890_find_val(bq->init_data.ichg, TBL_ICHG);
+		if (bq->policy_enabled) {
+			scoped_guard(mutex, &bq->lock) {
+				bq->user_ichg = min(val->intval, maxval);
+				target = bq->active_ichg_cap > 0 ?
+					 min(bq->user_ichg, bq->active_ichg_cap) :
+					 bq->user_ichg;
+				lval = bq25890_find_idx(target, TBL_ICHG);
+				ret = bq25890_field_write(bq, F_ICHG, lval);
+			}
+			break;
+		}
 		lval = bq25890_find_idx(min(val->intval, maxval), TBL_ICHG);
 		return bq25890_field_write(bq, F_ICHG, lval);
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
+		if (bq->policy_enabled &&
+		    val->intval < (int)bq25890_tables[TBL_VREG].rt.min)
+			return -EINVAL;
 		maxval = bq25890_find_val(bq->init_data.vreg, TBL_VREG);
+		if (bq->policy_enabled) {
+			scoped_guard(mutex, &bq->lock) {
+				bq->user_vreg = min(val->intval, maxval);
+				target = bq->active_vreg_cap > 0 ?
+					 min(bq->user_vreg, bq->active_vreg_cap) :
+					 bq->user_vreg;
+				lval = bq25890_find_idx(target, TBL_VREG);
+				ret = bq25890_field_write(bq, F_VREG, lval);
+			}
+			break;
+		}
 		lval = bq25890_find_idx(min(val->intval, maxval), TBL_VREG);
 		return bq25890_field_write(bq, F_VREG, lval);
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
+		if (bq->policy_enabled) {
+			if (val->intval < BQ25890_IINLIM_MIN_UA)
+				return -EINVAL;
+			scoped_guard(mutex, &bq->lock) {
+				bq->user_ilim = min_t(int, val->intval,
+						      bq->init_data.ilim);
+				target = bq->active_ilim_cap > 0 ?
+					 min(bq->user_ilim, bq->active_ilim_cap) :
+					 bq->user_ilim;
+				lval = bq25890_find_idx(target, TBL_IINLIM);
+				ret = bq25890_field_write(bq, F_IINLIM, lval);
+			}
+			break;
+		}
 		lval = bq25890_find_idx(val->intval, TBL_IINLIM);
 		return bq25890_field_write(bq, F_IINLIM, lval);
 	case POWER_SUPPLY_PROP_ONLINE:
-		ret = bq25890_field_write(bq, F_EN_HIZ, !val->intval);
-		if (!ret)
-			bq->force_hiz = !val->intval;
+		scoped_guard(mutex, &bq->lock) {
+			ret = bq25890_field_write(bq, F_EN_HIZ, !val->intval);
+			if (!ret) {
+				bq->force_hiz = !val->intval;
+				if (bq->policy_enabled && bq->force_hiz)
+					bq25890_set_watchdog(bq, false);
+			}
+		}
 		bq25890_update_state(bq, psp, &state);
-		return ret;
+		break;
 	default:
 		return -EINVAL;
 	}
+
+	if (bq->policy_enabled && !bq->suspended)
+		mod_delayed_work(bq->monitor_wq, &bq->policy_work, 0);
+
+	return ret;
 }
 
 static int bq25890_power_supply_property_is_writeable(struct power_supply *psy,
@@ -794,7 +1108,10 @@ static int bq25890_get_chip_state(struct bq25890_device *bq,
 		{F_BOOST_FAULT, &state->boost_fault},
 		{F_BAT_FAULT,	&state->bat_fault},
 		{F_CHG_FAULT,	&state->chrg_fault},
-		{F_NTC_FAULT,	&state->ntc_fault}
+		{F_NTC_FAULT,	&state->ntc_fault},
+		{F_VBUS_GD,	&state->vbus_gd},
+		{F_VBUS_STAT,	&state->vbus_stat},
+		{F_OTG_CFG,	&state->otg},
 	};
 
 	for (i = 0; i < ARRAY_SIZE(state_fields); i++) {
@@ -867,6 +1184,9 @@ static irqreturn_t bq25890_irq_handler_thread(int irq, void *private)
 	ret = __bq25890_handle_irq(bq);
 	mutex_unlock(&bq->lock);
 
+	if (bq->policy_enabled && !bq->suspended)
+		mod_delayed_work(bq->monitor_wq, &bq->policy_work, 0);
+
 	return ret;
 }
 
@@ -937,9 +1257,10 @@ static int bq25890_rw_init_data(struct bq25890_device *bq)
 
 static int bq25890_hw_init(struct bq25890_device *bq)
 {
+	bool skip_reset = bq->skip_reset || bq->chip_version == SY6970;
 	int ret;
 
-	if (!bq->skip_reset) {
+	if (!skip_reset) {
 		ret = bq25890_chip_reset(bq);
 		if (ret < 0) {
 			dev_dbg(bq->dev, "Reset failed %d\n", ret);
@@ -947,10 +1268,15 @@ static int bq25890_hw_init(struct bq25890_device *bq)
 		}
 	} else {
 		/*
-		 * Ensure charging is enabled, on some boards where the fw
-		 * takes care of initalizition F_CHG_CFG is set to 0 before
-		 * handing control over to the OS.
+		 * Ensure Hi-Z is cleared and charging is enabled when skipping
+		 * chip reset (e.g. SY6970 or firmware-initialized boards).
 		 */
+		ret = bq25890_field_write(bq, F_EN_HIZ, 0);
+		if (ret < 0) {
+			dev_dbg(bq->dev, "Disabling Hi-Z failed %d\n", ret);
+			return ret;
+		}
+
 		ret = bq25890_field_write(bq, F_CHG_CFG, 1);
 		if (ret < 0) {
 			dev_dbg(bq->dev, "Enabling charging failed %d\n", ret);
@@ -969,6 +1295,43 @@ static int bq25890_hw_init(struct bq25890_device *bq)
 	ret = bq25890_rw_init_data(bq);
 	if (ret)
 		return ret;
+
+	if (bq->policy_enabled) {
+		int max_ichg = bq25890_find_val(bq->init_data.ichg, TBL_ICHG);
+		int max_vreg = bq25890_find_val(bq->init_data.vreg, TBL_VREG);
+		int boot_ilim = min_t(int, bq->init_data.ilim,
+				      BQ25890_DEFAULT_INPUT_CUR);
+		int boot_ichg = min(max_ichg, BQ25890_UNKNOWN_TEMP_ICHG_UA);
+
+		/*
+		 * Disable proprietary D+/D- protocols (HVDCP/MaxCharge) and ICO
+		 * so USB-PD policy owns input limits and D+/D- stays free for hsphy.
+		 */
+		bq25890_field_write(bq, F_HVDCP_EN, 0);
+		bq25890_field_write(bq, F_MAXC_EN, 0);
+		bq25890_field_write(bq, F_ICO_EN, 0);
+		bq25890_field_write(bq, F_VRECHG, 1); /* 200 mV */
+		bq25890_field_write(bq, F_CHG_TMR, 3); /* 20 h */
+
+		bq->active_ilim_cap = boot_ilim;
+		bq->active_ichg_cap = boot_ichg;
+		bq->active_vreg_cap = max_vreg;
+		bq->jeita_zone = BQ25890_JEITA_UNKNOWN;
+
+		ret = bq25890_set_vindpm(bq, bq->init_data.vlim);
+		if (ret < 0)
+			return ret;
+
+		ret = bq25890_field_write(bq, F_IINLIM,
+					  bq25890_find_idx(boot_ilim, TBL_IINLIM));
+		if (ret < 0)
+			return ret;
+
+		ret = bq25890_field_write(bq, F_ICHG,
+					  bq25890_find_idx(boot_ichg, TBL_ICHG));
+		if (ret < 0)
+			return ret;
+	}
 
 	ret = bq25890_get_chip_state(bq, &bq->state);
 	if (ret < 0) {
@@ -992,6 +1355,7 @@ static const enum power_supply_property bq25890_power_supply_props[] = {
 	POWER_SUPPLY_PROP_STATUS,
 	POWER_SUPPLY_PROP_CHARGE_TYPE,
 	POWER_SUPPLY_PROP_ONLINE,
+	POWER_SUPPLY_PROP_PRESENT,
 	POWER_SUPPLY_PROP_HEALTH,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX,
@@ -999,6 +1363,7 @@ static const enum power_supply_property bq25890_power_supply_props[] = {
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX,
 	POWER_SUPPLY_PROP_PRECHARGE_CURRENT,
 	POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT,
+	POWER_SUPPLY_PROP_INPUT_VOLTAGE_LIMIT,
 	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
 	POWER_SUPPLY_PROP_CURRENT_NOW,
@@ -1007,6 +1372,7 @@ static const enum power_supply_property bq25890_power_supply_props[] = {
 
 static char *bq25890_charger_supplied_to[] = {
 	"main-battery",
+	"sc27xx-fgu",
 };
 
 static const struct power_supply_desc bq25890_power_supply_desc = {
@@ -1034,6 +1400,7 @@ static int bq25890_power_supply_init(struct bq25890_device *bq)
 	bq->desc = bq25890_power_supply_desc;
 	bq->desc.name = bq->name;
 
+	psy_cfg.fwnode = dev_fwnode(bq->dev);
 	psy_cfg.supplied_to = bq25890_charger_supplied_to;
 	psy_cfg.num_supplicants = ARRAY_SIZE(bq25890_charger_supplied_to);
 
@@ -1164,6 +1531,12 @@ static int bq25890_vbus_enable(struct regulator_dev *rdev)
 	if (bq->secondary_chrg)
 		power_supply_set_property(bq->secondary_chrg, POWER_SUPPLY_PROP_ONLINE, &val);
 
+	if (bq->policy_enabled) {
+		cancel_delayed_work_sync(&bq->wdt_work);
+		scoped_guard(mutex, &bq->lock)
+			bq25890_set_watchdog(bq, false);
+	}
+
 	return bq25890_set_otg_cfg(bq, 1);
 }
 
@@ -1181,6 +1554,9 @@ static int bq25890_vbus_disable(struct regulator_dev *rdev)
 
 	if (bq->secondary_chrg)
 		power_supply_set_property(bq->secondary_chrg, POWER_SUPPLY_PROP_ONLINE, &val);
+
+	if (bq->policy_enabled && !bq->suspended)
+		mod_delayed_work(bq->monitor_wq, &bq->policy_work, 0);
 
 	return 0;
 }
@@ -1282,6 +1658,10 @@ static int bq25890_get_chip_version(struct bq25890_device *bq)
 
 	id = bq25890_field_read(bq, F_PN);
 	if (id < 0) {
+		if (id == -EIO || id == -ENXIO) {
+			dev_dbg(bq->dev, "No BQ25890/SY6970 charger found (%d)\n", id);
+			return -ENODEV;
+		}
 		dev_err(bq->dev, "Cannot read chip ID: %d\n", id);
 		return id;
 	}
@@ -1293,6 +1673,10 @@ static int bq25890_get_chip_version(struct bq25890_device *bq)
 	}
 
 	switch (id) {
+	case SY6970_ID:
+		bq->chip_version = SY6970;
+		break;
+
 	case BQ25890_ID:
 		bq->chip_version = BQ25890;
 		break;
@@ -1322,6 +1706,9 @@ static int bq25890_get_chip_version(struct bq25890_device *bq)
 		dev_err(bq->dev, "Unknown chip ID %d\n", id);
 		return -ENODEV;
 	}
+
+	dev_info(bq->dev, "Detected %s (PN=%d, rev=%d)\n",
+		 bq25890_chip_name[bq->chip_version], id, rev);
 
 	return 0;
 }
@@ -1419,6 +1806,22 @@ static int bq25890_fw_probe(struct bq25890_device *bq)
 	device_property_read_u32(bq->dev, "linux,pump-express-vbus-max",
 				 &bq->pump_express_vbus_max);
 
+	ret = device_property_read_u32(bq->dev, "input-current-limit-microamp",
+				       &val);
+	if (ret == 0)
+		bq->init_data.ilim = clamp(val, BQ25890_IINLIM_MIN_UA,
+					   BQ25890_IINLIM_MAX_UA);
+	else
+		bq->init_data.ilim = BQ25890_IINLIM_MAX_UA;
+
+	ret = device_property_read_u32(bq->dev, "input-voltage-limit-microvolt",
+				       &val);
+	if (ret == 0)
+		bq->init_data.vlim = clamp(val, BQ25890_VINDPM_MIN_UV,
+					   BQ25890_VINDPM_MAX_UV);
+	else
+		bq->init_data.vlim = BQ25890_VINDPM_DEF_UV;
+
 	ret = device_property_read_u32(bq->dev, "linux,iinlim-percentage", &val);
 	if (ret == 0) {
 		if (val > 100) {
@@ -1444,6 +1847,429 @@ static int bq25890_fw_probe(struct bq25890_device *bq)
 	init->boostf = device_property_read_bool(bq->dev, "ti,boost-low-freq");
 
 	return 0;
+}
+
+static bool bq25890_is_bat_supplicant(struct bq25890_device *bq,
+				      struct power_supply *psy)
+{
+	size_t i;
+
+	if (!psy || !psy->desc || psy->desc->type != POWER_SUPPLY_TYPE_BATTERY)
+		return false;
+
+	if (psy == bq->charger)
+		return false;
+
+	if (psy->num_supplies == 0 || !psy->supplied_from)
+		return true;
+
+	if (!bq->charger || !bq->charger->desc || !bq->charger->desc->name)
+		return false;
+
+	for (i = 0; i < psy->num_supplies; i++) {
+		if (psy->supplied_from[i] &&
+		    !strcmp(psy->supplied_from[i], bq->charger->desc->name))
+			return true;
+	}
+
+	return false;
+}
+
+static int bq25890_find_psy_cb(struct power_supply *psy, void *data)
+{
+	struct bq25890_device *bq = data;
+
+	if (!psy->desc || !psy->desc->name)
+		return 0;
+
+	scoped_guard(spinlock_irqsave, &bq->psy_name_lock) {
+		if (!bq->tcpm_psy_name[0] &&
+		    strstarts(psy->desc->name, "tcpm-source-psy-")) {
+			strscpy(bq->tcpm_psy_name, psy->desc->name,
+				sizeof(bq->tcpm_psy_name));
+		} else if (!bq->bat_psy_name[0] &&
+			   bq25890_is_bat_supplicant(bq, psy)) {
+			strscpy(bq->bat_psy_name, psy->desc->name,
+				sizeof(bq->bat_psy_name));
+		}
+	}
+
+	return 0;
+}
+
+static int bq25890_psy_notifier(struct notifier_block *nb,
+				unsigned long evt, void *data)
+{
+	struct bq25890_device *bq =
+		container_of(nb, struct bq25890_device, psy_nb);
+	struct power_supply *psy = data;
+	bool kick = false;
+
+	if (evt != PSY_EVENT_PROP_CHANGED || !psy || !psy->desc ||
+	    !psy->desc->name)
+		return NOTIFY_OK;
+
+	if (strstarts(psy->desc->name, "tcpm-source-psy-")) {
+		scoped_guard(spinlock_irqsave, &bq->psy_name_lock) {
+			strscpy(bq->tcpm_psy_name, psy->desc->name,
+				sizeof(bq->tcpm_psy_name));
+		}
+		kick = true;
+	} else if (bq25890_is_bat_supplicant(bq, psy)) {
+		scoped_guard(spinlock_irqsave, &bq->psy_name_lock) {
+			if (!bq->bat_psy_name[0]) {
+				strscpy(bq->bat_psy_name, psy->desc->name,
+					sizeof(bq->bat_psy_name));
+				kick = true;
+			}
+		}
+	}
+
+	if (kick && !bq->suspended)
+		mod_delayed_work(bq->monitor_wq, &bq->policy_work, 0);
+
+	return NOTIFY_OK;
+}
+
+static void bq25890_unreg_psy_notifier(void *data)
+{
+	struct bq25890_device *bq = data;
+
+	power_supply_unreg_notifier(&bq->psy_nb);
+}
+
+static void bq25890_disable_irq_wake(void *data)
+{
+	struct bq25890_device *bq = data;
+
+	disable_irq_wake(bq->client->irq);
+}
+
+static void bq25890_wdt_work(struct work_struct *work)
+{
+	struct bq25890_device *bq =
+		container_of(work, struct bq25890_device, wdt_work.work);
+
+	guard(mutex)(&bq->lock);
+
+	if (bq->suspended || !bq->watchdog_enable)
+		return;
+
+	bq25890_watchdog_reset(bq);
+	if (bq->watchdog_enable)
+		queue_delayed_work(bq->monitor_wq, &bq->wdt_work,
+				   msecs_to_jiffies(BQ25890_WDT_PET_INTERVAL_MS));
+}
+
+static void bq25890_policy_work(struct work_struct *work)
+{
+	struct bq25890_device *bq =
+		container_of(work, struct bq25890_device, policy_work.work);
+	char tcpm_name[sizeof(bq->tcpm_psy_name)];
+	char bat_name[sizeof(bq->bat_psy_name)];
+	struct power_supply *tcpm_psy, *bat_psy;
+	bool has_tcpm = false, tcpm_online = false;
+	int tcpm_uv = 0, tcpm_ua = 0;
+	bool bat_temp_valid = false, bat_present = true;
+	int bat_temp = 0;
+	struct bq25890_state state;
+	enum bq25890_jeita_zone old_zone, zone;
+	int max_ichg, max_vreg, safe_ichg;
+	int src_uv, target_ilim, target_vindpm, target_ichg, target_vreg;
+	int cur_vindpm, ret;
+	unsigned int poll_ms;
+	bool chg_allow, was_online;
+	u8 faults, old_faults;
+
+	scoped_guard(spinlock_irqsave, &bq->psy_name_lock) {
+		strscpy(tcpm_name, bq->tcpm_psy_name, sizeof(tcpm_name));
+		strscpy(bat_name, bq->bat_psy_name, sizeof(bat_name));
+	}
+
+	if (!tcpm_name[0] || !bat_name[0]) {
+		power_supply_for_each_psy(bq, bq25890_find_psy_cb);
+		scoped_guard(spinlock_irqsave, &bq->psy_name_lock) {
+			strscpy(tcpm_name, bq->tcpm_psy_name, sizeof(tcpm_name));
+			strscpy(bat_name, bq->bat_psy_name, sizeof(bat_name));
+		}
+	}
+
+	/* Query peer power supplies outside bq->lock to avoid AB-BA deadlocks. */
+	if (tcpm_name[0]) {
+		tcpm_psy = power_supply_get_by_name(tcpm_name);
+		if (tcpm_psy) {
+			union power_supply_propval val;
+
+			has_tcpm = true;
+			if (!power_supply_get_property(tcpm_psy,
+						       POWER_SUPPLY_PROP_ONLINE,
+						       &val))
+				tcpm_online = !!val.intval;
+			if (!power_supply_get_property(tcpm_psy,
+						       POWER_SUPPLY_PROP_VOLTAGE_NOW,
+						       &val))
+				tcpm_uv = val.intval;
+			if (!power_supply_get_property(tcpm_psy,
+						       POWER_SUPPLY_PROP_CURRENT_MAX,
+						       &val))
+				tcpm_ua = val.intval;
+			power_supply_put(tcpm_psy);
+		} else {
+			scoped_guard(spinlock_irqsave, &bq->psy_name_lock)
+				bq->tcpm_psy_name[0] = '\0';
+		}
+	}
+
+	if (bat_name[0]) {
+		bat_psy = power_supply_get_by_name(bat_name);
+		if (bat_psy) {
+			union power_supply_propval val;
+
+			if (!power_supply_get_property(bat_psy,
+						       POWER_SUPPLY_PROP_TEMP,
+						       &val)) {
+				bat_temp = val.intval;
+				bat_temp_valid = true;
+			}
+			if (!power_supply_get_property(bat_psy,
+						       POWER_SUPPLY_PROP_PRESENT,
+						       &val))
+				bat_present = !!val.intval;
+			power_supply_put(bat_psy);
+		} else {
+			scoped_guard(spinlock_irqsave, &bq->psy_name_lock)
+				bq->bat_psy_name[0] = '\0';
+		}
+	}
+
+	guard(mutex)(&bq->lock);
+
+	if (bq->suspended)
+		return;
+
+	ret = bq25890_get_chip_state(bq, &state);
+	if (ret < 0) {
+		queue_delayed_work(bq->monitor_wq, &bq->policy_work,
+				   msecs_to_jiffies(5000));
+		return;
+	}
+	bq->state = state;
+
+	max_ichg = bq25890_find_val(bq->init_data.ichg, TBL_ICHG);
+	max_vreg = bq25890_find_val(bq->init_data.vreg, TBL_VREG);
+	safe_ichg = min(max_ichg, BQ25890_5V_ICHG_MAX_UA);
+
+	if (state.otg || state.vbus_stat == BQ25890_VBUS_STAT_OTG) {
+		was_online = bq->reported_online || bq->reported_vbus_gd ||
+			     bq->last_src_uv != 0;
+		bq25890_set_vindpm(bq, bq->init_data.vlim);
+		bq25890_field_write(bq, F_IINLIM,
+				    bq25890_find_idx(BQ25890_DEFAULT_INPUT_CUR,
+						     TBL_IINLIM));
+		bq->active_ilim_cap = BQ25890_DEFAULT_INPUT_CUR;
+		bq->active_ichg_cap = safe_ichg;
+		bq->active_vreg_cap = max_vreg;
+		if (bq->watchdog_enable)
+			bq25890_set_watchdog(bq, false);
+		bq25890_field_write(bq, F_CONV_RATE, 0);
+		bq->jeita_zone = BQ25890_JEITA_UNKNOWN;
+		bq->last_src_uv = 0;
+		bq->last_ilim = 0;
+		bq->last_ichg = 0;
+		bq->reported_online = false;
+		bq->reported_vbus_gd = false;
+		bq->reported_chrg_status = 0;
+		bq->reported_faults = 0;
+		bq->settle_retries = 0;
+		if (was_online)
+			power_supply_changed(bq->charger);
+		return;
+	}
+
+	if (!state.online && !state.vbus_gd && !tcpm_online) {
+		was_online = bq->reported_online || bq->reported_vbus_gd ||
+			     bq->last_src_uv != 0;
+		bq25890_field_write(bq, F_ICHG,
+				    bq25890_find_idx(safe_ichg, TBL_ICHG));
+		bq25890_field_write(bq, F_IINLIM,
+				    bq25890_find_idx(BQ25890_DEFAULT_INPUT_CUR,
+						     TBL_IINLIM));
+		bq25890_set_vindpm(bq, bq->init_data.vlim);
+		bq25890_field_write(bq, F_VREG,
+				    bq25890_find_idx(max_vreg, TBL_VREG));
+		bq->active_ilim_cap = BQ25890_DEFAULT_INPUT_CUR;
+		bq->active_ichg_cap = safe_ichg;
+		bq->active_vreg_cap = max_vreg;
+		bq->jeita_zone = BQ25890_JEITA_UNKNOWN;
+		bq->last_src_uv = 0;
+		bq->last_ilim = 0;
+		bq->last_ichg = 0;
+		bq->reported_online = false;
+		bq->reported_vbus_gd = false;
+		bq->reported_chrg_status = 0;
+		bq->reported_faults = 0;
+		bq->settle_retries = 0;
+		if (bq->watchdog_enable)
+			bq25890_set_watchdog(bq, false);
+		bq25890_field_write(bq, F_CONV_RATE, 0);
+		if (was_online)
+			power_supply_changed(bq->charger);
+		return;
+	}
+
+	if (has_tcpm && tcpm_online) {
+		src_uv = tcpm_uv > 0 ? tcpm_uv : 5000000;
+		if (tcpm_ua > 0)
+			target_ilim = tcpm_ua;
+		else
+			target_ilim = bq25890_bc12_ilim(bq, state.vbus_stat);
+	} else {
+		src_uv = 5000000;
+		if (has_tcpm)
+			target_ilim = BQ25890_DEFAULT_INPUT_CUR;
+		else
+			target_ilim = bq25890_bc12_ilim(bq, state.vbus_stat);
+	}
+	target_ilim = clamp_t(int, target_ilim, BQ25890_IINLIM_MIN_UA,
+			      bq->init_data.ilim);
+
+	if (src_uv >= BQ25890_HV_VBUS_THRESH_UV) {
+		target_vindpm = clamp_t(int, src_uv - BQ25890_HV_VINDPM_DROP_UV,
+					bq->init_data.vlim,
+					BQ25890_VINDPM_MAX_UV);
+		target_ichg = max_ichg;
+	} else {
+		target_vindpm = bq->init_data.vlim;
+		target_ichg = safe_ichg;
+	}
+
+	target_vreg = max_vreg;
+	old_zone = bq->jeita_zone;
+	zone = bat_temp_valid ?
+	       bq25890_eval_jeita_zone(old_zone, bat_temp) :
+	       BQ25890_JEITA_UNKNOWN;
+	bq->jeita_zone = zone;
+
+	chg_allow = bat_present && !bq->force_hiz;
+
+	switch (zone) {
+	case BQ25890_JEITA_COLD:
+	case BQ25890_JEITA_HOT:
+		chg_allow = false;
+		target_ichg = 0;
+		target_vreg = min(target_vreg, BQ25890_JEITA_DERATE_VREG_UV);
+		break;
+	case BQ25890_JEITA_VERY_COOL:
+		target_ichg = min(target_ichg, BQ25890_JEITA_VCOOL_ICHG_UA);
+		target_vreg = min(target_vreg, BQ25890_JEITA_DERATE_VREG_UV);
+		break;
+	case BQ25890_JEITA_COOL:
+		target_ichg = min(target_ichg, BQ25890_JEITA_COOL_ICHG_UA);
+		break;
+	case BQ25890_JEITA_WARM:
+		target_ichg = min(target_ichg, BQ25890_JEITA_WARM_ICHG_UA);
+		target_vreg = min(target_vreg, BQ25890_JEITA_DERATE_VREG_UV);
+		break;
+	case BQ25890_JEITA_NORMAL:
+		break;
+	case BQ25890_JEITA_UNKNOWN:
+	default:
+		target_ichg = min(target_ichg, BQ25890_UNKNOWN_TEMP_ICHG_UA);
+		if (src_uv >= BQ25890_HV_VBUS_THRESH_UV)
+			target_ilim = min(target_ilim,
+					  BQ25890_UNKNOWN_TEMP_HV_ILIM_UA);
+		break;
+	}
+
+	bq->active_ilim_cap = target_ilim;
+	bq->active_ichg_cap = target_ichg;
+	bq->active_vreg_cap = target_vreg;
+
+	if (bq->user_ilim > 0)
+		target_ilim = min(target_ilim, bq->user_ilim);
+	if (bq->user_ichg > 0)
+		target_ichg = min(target_ichg, bq->user_ichg);
+	if (bq->user_vreg > 0)
+		target_vreg = min(target_vreg, bq->user_vreg);
+
+	cur_vindpm = bq25890_get_vindpm(bq);
+	if (cur_vindpm > 0 && target_vindpm < cur_vindpm) {
+		bq25890_field_write(bq, F_ICHG,
+				    bq25890_find_idx(target_ichg, TBL_ICHG));
+		bq25890_field_write(bq, F_IINLIM,
+				    bq25890_find_idx(target_ilim, TBL_IINLIM));
+		bq25890_set_vindpm(bq, target_vindpm);
+		bq25890_field_write(bq, F_VREG,
+				    bq25890_find_idx(target_vreg, TBL_VREG));
+	} else {
+		bq25890_field_write(bq, F_VREG,
+				    bq25890_find_idx(target_vreg, TBL_VREG));
+		bq25890_set_vindpm(bq, target_vindpm);
+		bq25890_field_write(bq, F_IINLIM,
+				    bq25890_find_idx(target_ilim, TBL_IINLIM));
+		bq25890_field_write(bq, F_ICHG,
+				    bq25890_find_idx(target_ichg, TBL_ICHG));
+	}
+
+	bq25890_field_write(bq, F_EN_HIZ, bq->force_hiz);
+	bq25890_field_write(bq, F_CHG_CFG, chg_allow);
+	bq25890_field_write(bq, F_CONV_RATE, state.online && !bq->force_hiz);
+
+	if (chg_allow && !bq->force_hiz) {
+		if (!bq->watchdog_enable)
+			bq25890_set_watchdog(bq, true);
+		else
+			bq25890_watchdog_reset(bq);
+	} else if (bq->watchdog_enable) {
+		bq25890_set_watchdog(bq, false);
+	}
+
+	faults = (state.chrg_fault << 4) | (state.boost_fault << 2) |
+		 (state.bat_fault << 1);
+	old_faults = bq->reported_faults;
+	if (faults && faults != old_faults)
+		dev_warn(bq->dev,
+			 "charger fault (chg=%u boost=%u bat=%u)\n",
+			 state.chrg_fault, state.boost_fault, state.bat_fault);
+
+	if (zone != old_zone || src_uv != bq->last_src_uv ||
+	    target_ilim != bq->last_ilim || target_ichg != bq->last_ichg)
+		dev_info(bq->dev,
+			 "policy: vbus=%dmV ilim=%dmA ichg=%dmA vreg=%dmV vindpm=%dmV jeita=%s temp=%d.%dC chg=%d\n",
+			 src_uv / 1000, target_ilim / 1000, target_ichg / 1000,
+			 target_vreg / 1000, target_vindpm / 1000,
+			 bq25890_jeita_zone_name(zone),
+			 bat_temp_valid ? bat_temp / 10 : 0,
+			 bat_temp_valid ? abs(bat_temp % 10) : 0,
+			 chg_allow);
+
+	if (zone != old_zone || faults != old_faults ||
+	    src_uv != bq->last_src_uv ||
+	    state.online != bq->reported_online ||
+	    state.vbus_gd != bq->reported_vbus_gd ||
+	    state.chrg_status != bq->reported_chrg_status)
+		power_supply_changed(bq->charger);
+
+	bq->last_src_uv = src_uv;
+	bq->last_ilim = target_ilim;
+	bq->last_ichg = target_ichg;
+	bq->reported_online = state.online;
+	bq->reported_vbus_gd = state.vbus_gd;
+	bq->reported_chrg_status = state.chrg_status;
+	bq->reported_faults = faults;
+
+	if (tcpm_online && !state.online &&
+	    bq->settle_retries < BQ25890_SETTLE_MAX_RETRIES) {
+		bq->settle_retries++;
+		poll_ms = BQ25890_SETTLE_POLL_MS;
+	} else {
+		if (state.online)
+			bq->settle_retries = 0;
+		poll_ms = BQ25890_POLL_INTERVAL_MS;
+	}
+
+	queue_delayed_work(bq->monitor_wq, &bq->policy_work,
+			   msecs_to_jiffies(poll_ms));
 }
 
 static void bq25890_non_devm_cleanup(void *data)
@@ -1474,7 +2300,9 @@ static int bq25890_probe(struct i2c_client *client)
 	bq->id = -1;
 
 	mutex_init(&bq->lock);
+	spin_lock_init(&bq->psy_name_lock);
 	INIT_DELAYED_WORK(&bq->pump_express_work, bq25890_pump_express_work);
+	bq->policy_enabled = device_property_present(dev, "monitored-battery");
 
 	bq->rmap = devm_regmap_init_i2c(client, &bq25890_regmap_config);
 	if (IS_ERR(bq->rmap))
@@ -1490,7 +2318,8 @@ static int bq25890_probe(struct i2c_client *client)
 
 	ret = bq25890_get_chip_version(bq);
 	if (ret) {
-		dev_err(dev, "Cannot read chip ID or unknown chip: %d\n", ret);
+		if (ret != -ENODEV)
+			dev_err(dev, "Cannot read chip ID or unknown chip: %d\n", ret);
 		return ret;
 	}
 
@@ -1531,6 +2360,39 @@ static int bq25890_probe(struct i2c_client *client)
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "registering power supply\n");
 
+	if (bq->policy_enabled) {
+		bq->monitor_wq = devm_alloc_ordered_workqueue(dev,
+							      "bq25890-monitor-wq",
+							      WQ_MEM_RECLAIM | WQ_FREEZABLE);
+		if (!bq->monitor_wq)
+			return -ENOMEM;
+
+		ret = devm_delayed_work_autocancel(dev, &bq->wdt_work,
+						   bq25890_wdt_work);
+		if (ret)
+			return dev_err_probe(dev, ret,
+					     "registering watchdog work\n");
+
+		ret = devm_delayed_work_autocancel(dev, &bq->policy_work,
+						   bq25890_policy_work);
+		if (ret)
+			return dev_err_probe(dev, ret,
+					     "registering policy work\n");
+
+		bq->psy_nb.notifier_call = bq25890_psy_notifier;
+		bq->psy_nb.priority = 1;
+		ret = power_supply_reg_notifier(&bq->psy_nb);
+		if (ret)
+			return dev_err_probe(dev, ret,
+					     "registering psy notifier\n");
+
+		ret = devm_add_action_or_reset(dev, bq25890_unreg_psy_notifier, bq);
+		if (ret)
+			return ret;
+
+		devm_device_init_wakeup(dev);
+	}
+
 	ret = devm_request_threaded_irq(dev, client->irq, NULL,
 					bq25890_irq_handler_thread,
 					IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
@@ -1538,11 +2400,26 @@ static int bq25890_probe(struct i2c_client *client)
 	if (ret)
 		return ret;
 
+	if (bq->policy_enabled) {
+		ret = enable_irq_wake(client->irq);
+		if (!ret) {
+			ret = devm_add_action_or_reset(dev,
+						       bq25890_disable_irq_wake,
+						       bq);
+			if (ret)
+				return ret;
+		}
+	}
+
 	if (!IS_ERR_OR_NULL(bq->usb_phy)) {
 		INIT_WORK(&bq->usb_work, bq25890_usb_work);
 		bq->usb_nb.notifier_call = bq25890_usb_notifier;
 		usb_register_notifier(bq->usb_phy, &bq->usb_nb);
 	}
+
+	if (bq->policy_enabled)
+		mod_delayed_work(bq->monitor_wq, &bq->policy_work,
+				 msecs_to_jiffies(100));
 
 	return 0;
 }
@@ -1556,7 +2433,7 @@ static void bq25890_remove(struct i2c_client *client)
 		cancel_work_sync(&bq->usb_work);
 	}
 
-	if (!bq->skip_reset) {
+	if (!bq->skip_reset && bq->chip_version != SY6970) {
 		/* reset all registers to default values */
 		bq25890_chip_reset(bq);
 	}
@@ -1588,12 +2465,75 @@ static void bq25890_shutdown(struct i2c_client *client)
 static int bq25890_suspend(struct device *dev)
 {
 	struct bq25890_device *bq = dev_get_drvdata(dev);
+	struct bq25890_state state;
+	int cur_vindpm, cur_ichg, cur_iinlim, ret;
+
+	if (!bq->policy_enabled) {
+		/*
+		 * If charger is removed, while in suspend, make sure ADC is diabled
+		 * since it consumes slightly more power.
+		 */
+		return bq25890_field_write(bq, F_CONV_RATE, 0);
+	}
+
+	scoped_guard(mutex, &bq->lock)
+		bq->suspended = true;
+
+	cancel_delayed_work_sync(&bq->policy_work);
+	cancel_delayed_work_sync(&bq->wdt_work);
+
+	guard(mutex)(&bq->lock);
+
+	bq25890_field_write(bq, F_CONV_RATE, 0);
 
 	/*
-	 * If charger is removed, while in suspend, make sure ADC is diabled
-	 * since it consumes slightly more power.
+	 * Disable the hardware watchdog before entering suspend so it cannot
+	 * expire while the AP is asleep, and derate unattended charging.
 	 */
-	return bq25890_field_write(bq, F_CONV_RATE, 0);
+	ret = bq25890_set_watchdog(bq, false);
+	if (ret == -EIO)
+		ret = bq25890_set_watchdog(bq, false);
+	if (ret < 0) {
+		bq->suspended = false;
+		mod_delayed_work(bq->monitor_wq, &bq->policy_work, 0);
+		return ret;
+	}
+
+	ret = bq25890_get_chip_state(bq, &state);
+	if (!ret && state.vbus_gd && !state.otg &&
+	    state.vbus_stat != BQ25890_VBUS_STAT_OTG) {
+		if (bq->jeita_zone == BQ25890_JEITA_COLD ||
+		    bq->jeita_zone == BQ25890_JEITA_HOT ||
+		    bq->force_hiz) {
+			bq25890_field_write(bq, F_CHG_CFG, 0);
+		} else {
+			cur_vindpm = bq25890_get_vindpm(bq);
+			cur_ichg = bq25890_field_read(bq, F_ICHG);
+			cur_iinlim = bq25890_field_read(bq, F_IINLIM);
+			if (cur_ichg >= 0 &&
+			    (int)bq25890_find_val(cur_ichg, TBL_ICHG) >
+			    BQ25890_SUSPEND_ICHG_MAX_UA)
+				bq25890_field_write(bq, F_ICHG,
+						    bq25890_find_idx(BQ25890_SUSPEND_ICHG_MAX_UA,
+								     TBL_ICHG));
+			if (cur_iinlim >= 0) {
+				int cur_ua = bq25890_find_val(cur_iinlim, TBL_IINLIM);
+
+				if (cur_vindpm >= 5900000) {
+					if (cur_ua > BQ25890_SUSPEND_HV_IINDPM_UA)
+						bq25890_field_write(bq, F_IINLIM,
+								    bq25890_find_idx(BQ25890_SUSPEND_HV_IINDPM_UA,
+										     TBL_IINLIM));
+				} else if (cur_ua > BQ25890_SUSPEND_LV_IINDPM_UA) {
+					bq25890_field_write(bq, F_IINLIM,
+							    bq25890_find_idx(BQ25890_SUSPEND_LV_IINDPM_UA,
+									     TBL_IINLIM));
+				}
+			}
+		}
+	}
+
+	return 0;
 }
 
 static int bq25890_resume(struct device *dev)
@@ -1603,12 +2543,14 @@ static int bq25890_resume(struct device *dev)
 
 	mutex_lock(&bq->lock);
 
+	bq->suspended = false;
+
 	ret = bq25890_get_chip_state(bq, &bq->state);
 	if (ret < 0)
 		goto unlock;
 
 	/* Re-enable ADC only if charger is plugged in. */
-	if (bq->state.online) {
+	if (bq->state.online && !bq->state.hiz && !bq->state.otg) {
 		ret = bq25890_field_write(bq, F_CONV_RATE, 1);
 		if (ret < 0)
 			goto unlock;
@@ -1619,6 +2561,9 @@ static int bq25890_resume(struct device *dev)
 
 unlock:
 	mutex_unlock(&bq->lock);
+
+	if (bq->policy_enabled)
+		mod_delayed_work(bq->monitor_wq, &bq->policy_work, 0);
 
 	return ret;
 }
