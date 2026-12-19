@@ -619,7 +619,7 @@
 	status = "disabled";
 };
 
-/* SGM41542 Switching Charger on I2C4 (0x70700000, addr 0x3b) */
+/* Second-sourced switching chargers on I2C4 (0x70700000): SGM41542 (0x3b) or BQ25890/SY6970 (0x6a) */
 &i2c4 {
 	status = "okay";
 
@@ -634,17 +634,38 @@
 
 		regulators {
 			sgm4154x_otg_vbus: otg-vbus {
-				regulator-name = "sgm4154x-otg-vbus";
+				regulator-name = "usb-otg-vbus";
 				regulator-min-microvolt = <4850000>;
 				regulator-max-microvolt = <5300000>;
 			};
+		};
+	};
+
+	bq25890_chg: charger@6a {
+		compatible = "ti,bq25890";
+		reg = <0x6a>;
+		interrupt-parent = <&ap_gpio>;
+		interrupts = <156 IRQ_TYPE_EDGE_FALLING>;
+		ti,battery-regulation-voltage = <4400000>;
+		ti,charge-current = <2900000>;
+		ti,termination-current = <128000>;
+		ti,precharge-current = <192000>;
+		ti,minimum-sys-voltage = <3500000>;
+		ti,boost-voltage = <5000000>;
+		ti,boost-max-current = <1300000>;
+		input-current-limit-microamp = <2000000>;
+		input-voltage-limit-microvolt = <4500000>;
+		monitored-battery = <&bat>;
+
+		bq25890_otg_vbus: usb-otg-vbus {
+			regulator-name = "usb-otg-vbus";
 		};
 	};
 };
 
 /* SC2730 PMIC Type-C & USB PD controller */
 &pmic_typec_pd {
-	vbus-supply = <&sgm4154x_otg_vbus>;
+	/* OTG VBUS is resolved dynamically by name ("usb-otg-vbus") from whichever charger probes. */
 	status = "okay";
 
 	connector {
@@ -673,7 +694,7 @@
 &sc2730_fgu {
 	status = "okay";
 	monitored-battery = <&bat>;
-	power-supplies = <&sgm41542_chg>;
+	/* Chargers advertise supplied_to = "sc27xx-fgu" dynamically so either variant can probe. */
 	sprd,calib-resistance-micro-ohms = <10000>;
 	sprd,comp-resistance-mohm = <26>;
 	sprd,voltage-temp-table =
