@@ -2562,6 +2562,7 @@ static int nvt_charger_notifier_callback(struct notifier_block *nb,
 		return NOTIFY_DONE;
 
 	if (!strcmp(psy->desc->name, "sgm4154x-charger") ||
+	    strstarts(psy->desc->name, "bq25890-charger-") ||
 	    !strcmp(psy->desc->name, "usb")) {
 		ret = power_supply_get_property(psy, POWER_SUPPLY_PROP_ONLINE, &prop);
 		if (ret < 0) {
@@ -2605,6 +2606,8 @@ void nvt_charger_init(void)
 	* So check PS state in probe.
 	*/
 	psy = power_supply_get_by_name("sgm4154x-charger");
+	if (!psy)
+		psy = power_supply_get_by_name("bq25890-charger-0");
 	if (!psy)
 		psy = power_supply_get_by_name("usb");
 	if (psy) {
