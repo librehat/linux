@@ -471,12 +471,48 @@ static int sc27xx_pd_get_cc(struct tcpc_dev *tcpc,
 	return 0;
 }
 
+static struct regulator *sc27xx_pd_get_vbus_regulator(struct sc27xx_pd *pd)
+{
+	struct regulator *reg;
+	int ret;
+
+	reg = devm_regulator_get_optional(pd->dev, "vbus");
+	if (!IS_ERR(reg))
+		return reg;
+
+	ret = PTR_ERR(reg);
+	if (ret != -ENODEV)
+		return reg;
+
+	/*
+	 * Fall back to a regulator named "usb-otg-vbus" so boards with
+	 * second-sourced chargers can avoid a static DT vbus-supply phandle.
+	 */
+	reg = devm_regulator_get_optional(pd->dev, "usb-otg-vbus");
+	if (IS_ERR(reg) && PTR_ERR(reg) == -ENODEV)
+		return NULL;
+
+	return reg;
+}
+
 static int sc27xx_pd_set_vbus(struct tcpc_dev *tcpc, bool on, bool charge)
 {
 	struct sc27xx_pd *pd = tcpc_to_sc27xx_pd(tcpc);
 	int ret = 0;
 
 	mutex_lock(&pd->lock);
+
+	if (!pd->vbus) {
+		struct regulator *reg = sc27xx_pd_get_vbus_regulator(pd);
+
+		if (IS_ERR(reg)) {
+			ret = PTR_ERR(reg);
+			goto out;
+		}
+		pd->vbus = reg;
+		if (pd->vbus && !on && regulator_is_enabled(pd->vbus) > 0)
+			regulator_force_disable(pd->vbus);
+	}
 
 	if (!pd->vbus || pd->vbus_on == on)
 		goto out;
@@ -1666,16 +1702,13 @@ static int sc27xx_pd_probe(struct platform_device *pdev)
 	}
 	sc27xx_init_tcpc_dev(pd);
 
-	pd->vbus = devm_regulator_get_optional(pd->dev, "vbus");
+	pd->vbus = sc27xx_pd_get_vbus_regulator(pd);
 	if (IS_ERR(pd->vbus)) {
-		ret = PTR_ERR(pd->vbus);
-		if (ret != -ENODEV) {
-			dev_err_probe(pd->dev, ret,
-				      "failed to get vbus regulator\n");
-			goto err_put_fwnode;
-		}
+		ret = dev_err_probe(pd->dev, PTR_ERR(pd->vbus),
+				    "failed to get vbus regulator\n");
 		pd->vbus = NULL;
-	} else if (regulator_is_enabled(pd->vbus) > 0) {
+		goto err_put_fwnode;
+	} else if (pd->vbus && regulator_is_enabled(pd->vbus) > 0) {
 		regulator_force_disable(pd->vbus);
 	}
 
