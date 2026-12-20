@@ -17,6 +17,7 @@
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm.h>
+#include <linux/pm_runtime.h>
 #include <linux/regmap.h>
 #include <linux/slab.h>
 
@@ -256,13 +257,29 @@ static void sprd_iommu_hw_en(struct sprd_iommu_device *sdev, bool en)
 	sprd_iommu_update_bits(sdev, reg_cfg, mask, 0, val);
 }
 
+static void sprd_iommu_tlb_flush(struct sprd_iommu_device *sdev)
+{
+	unsigned int reg;
+
+	if (sdev->ver == SPRD_IOMMU_EX)
+		reg = SPRD_EX_UPDATE;
+	else
+		reg = SPRD_VAU_UPDATE;
+
+	/* clear IOMMU TLB buffer after page table updated */
+	sprd_iommu_write(sdev, reg, 0xffffffff);
+}
+
 static void sprd_iommu_cleanup(struct sprd_iommu_domain *dom)
 {
 	/* Nothing need to do if the domain hasn't been attached */
 	if (!dom->sdev || dom->sdev->dom != dom)
 		return;
 
-	sprd_iommu_hw_en(dom->sdev, false);
+	if (pm_runtime_get_if_in_use(dom->sdev->dev) > 0) {
+		sprd_iommu_hw_en(dom->sdev, false);
+		pm_runtime_put(dom->sdev->dev);
+	}
 	dom->sdev->dom = NULL;
 }
 
@@ -272,7 +289,9 @@ static void sprd_iommu_domain_free(struct iommu_domain *domain)
 	size_t pgt_size = sprd_iommu_pgt_size(domain);
 
 	sprd_iommu_cleanup(dom);
-	dma_free_coherent(dom->sdev->dev, pgt_size, dom->pgt_va, dom->pgt_pa);
+	if (dom->sdev)
+		dma_free_coherent(dom->sdev->dev, pgt_size, dom->pgt_va,
+				  dom->pgt_pa);
 	kfree(dom);
 }
 
@@ -311,7 +330,10 @@ static int sprd_iommu_attach_device(struct iommu_domain *domain,
 	}
 
 	sdev->dom = dom;
-	sprd_iommu_hw_init(sdev, dom);
+	if (pm_runtime_get_if_in_use(sdev->dev) > 0) {
+		sprd_iommu_hw_init(sdev, dom);
+		pm_runtime_put(sdev->dev);
+	}
 
 	return 0;
 }
@@ -380,15 +402,12 @@ static int sprd_iommu_sync_map(struct iommu_domain *domain,
 			       unsigned long iova, size_t size)
 {
 	struct sprd_iommu_domain *dom = to_sprd_domain(domain);
-	unsigned int reg;
 
-	if (dom->sdev->ver == SPRD_IOMMU_EX)
-		reg = SPRD_EX_UPDATE;
-	else
-		reg = SPRD_VAU_UPDATE;
+	if (dom->sdev && pm_runtime_get_if_in_use(dom->sdev->dev) > 0) {
+		sprd_iommu_tlb_flush(dom->sdev);
+		pm_runtime_put(dom->sdev->dev);
+	}
 
-	/* clear IOMMU TLB buffer after page table updated */
-	sprd_iommu_write(dom->sdev, reg, 0xffffffff);
 	return 0;
 }
 
@@ -422,7 +441,19 @@ static struct iommu_device *sprd_iommu_probe_device(struct device *dev)
 {
 	struct sprd_iommu_device *sdev = dev_iommu_priv_get(dev);
 
+	if (!device_link_add(dev, sdev->dev,
+			     DL_FLAG_STATELESS | DL_FLAG_PM_RUNTIME))
+		return ERR_PTR(-ENODEV);
+
 	return &sdev->iommu;
+}
+
+static void sprd_iommu_release_device(struct device *dev)
+{
+	struct sprd_iommu_device *sdev = dev_iommu_priv_get(dev);
+
+	if (sdev)
+		device_link_remove(dev, sdev->dev);
 }
 
 static int sprd_iommu_of_xlate(struct device *dev,
@@ -443,6 +474,7 @@ static int sprd_iommu_of_xlate(struct device *dev,
 static const struct iommu_ops sprd_iommu_ops = {
 	.domain_alloc_paging = sprd_iommu_domain_alloc_paging,
 	.probe_device	= sprd_iommu_probe_device,
+	.release_device	= sprd_iommu_release_device,
 	.device_group	= generic_single_device_group,
 	.of_xlate	= sprd_iommu_of_xlate,
 	.get_resv_regions = of_iommu_get_resv_regions,
@@ -554,6 +586,10 @@ static int sprd_iommu_probe(struct platform_device *pdev)
 	if (ret)
 		goto remove_sysfs;
 
+	pm_runtime_set_active(dev);
+	pm_runtime_enable(dev);
+	pm_runtime_idle(dev);
+
 	return 0;
 
 remove_sysfs:
@@ -568,15 +604,20 @@ free_page:
 static void sprd_iommu_remove(struct platform_device *pdev)
 {
 	struct sprd_iommu_device *sdev = platform_get_drvdata(pdev);
+	struct device *dev = &pdev->dev;
 
-	dma_free_coherent(sdev->dev, SPRD_IOMMU_PAGE_SIZE, sdev->prot_page_va, sdev->prot_page_pa);
+	pm_runtime_disable(dev);
+	if (!pm_runtime_status_suspended(dev))
+		sprd_iommu_clk_disable(sdev);
+	pm_runtime_set_suspended(dev);
 
-	platform_set_drvdata(pdev, NULL);
 	iommu_device_unregister(&sdev->iommu);
 	iommu_device_sysfs_remove(&sdev->iommu);
+	platform_set_drvdata(pdev, NULL);
+	dma_free_coherent(sdev->dev, SPRD_IOMMU_PAGE_SIZE, sdev->prot_page_va, sdev->prot_page_pa);
 }
 
-static int sprd_iommu_suspend(struct device *dev)
+static int __maybe_unused sprd_iommu_runtime_suspend(struct device *dev)
 {
 	struct sprd_iommu_device *sdev = dev_get_drvdata(dev);
 
@@ -588,7 +629,7 @@ static int sprd_iommu_suspend(struct device *dev)
 	return 0;
 }
 
-static int sprd_iommu_resume(struct device *dev)
+static int __maybe_unused sprd_iommu_runtime_resume(struct device *dev)
 {
 	struct sprd_iommu_device *sdev = dev_get_drvdata(dev);
 	int ret;
@@ -603,19 +644,23 @@ static int sprd_iommu_resume(struct device *dev)
 
 	if (sdev->dom) {
 		sprd_iommu_hw_init(sdev, sdev->dom);
-		sprd_iommu_sync_map(&sdev->dom->domain, 0, 0);
+		sprd_iommu_tlb_flush(sdev);
 	}
 
 	return 0;
 }
 
-static DEFINE_SIMPLE_DEV_PM_OPS(sprd_iommu_pm_ops,
-				sprd_iommu_suspend, sprd_iommu_resume);
+static const struct dev_pm_ops sprd_iommu_pm_ops = {
+	SET_RUNTIME_PM_OPS(sprd_iommu_runtime_suspend,
+			   sprd_iommu_runtime_resume, NULL)
+	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
+				pm_runtime_force_resume)
+};
 
 static struct platform_driver sprd_iommu_driver = {
 	.driver	= {
 		.name		= "sprd-iommu",
-		.pm		= pm_sleep_ptr(&sprd_iommu_pm_ops),
+		.pm		= pm_ptr(&sprd_iommu_pm_ops),
 		.of_match_table	= sprd_iommu_of_match,
 		.suppress_bind_attrs = true,
 	},
