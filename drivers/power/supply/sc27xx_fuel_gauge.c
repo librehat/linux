@@ -756,9 +756,24 @@ static int sc27xx_fgu_get_property(struct power_supply *psy,
 		val->intval = value * 1000;
 		break;
 
-	case POWER_SUPPLY_PROP_ENERGY_FULL_DESIGN:
+	case POWER_SUPPLY_PROP_CHARGE_FULL:
 		val->intval = data->total_cap * 1000;
 		break;
+
+	case POWER_SUPPLY_PROP_POWER_NOW: {
+		int cur, vol;
+
+		ret = sc27xx_fgu_get_cur_now(data, &cur);
+		if (ret)
+			goto error;
+
+		ret = sc27xx_fgu_get_vol_now(data, &vol);
+		if (ret)
+			goto error;
+
+		val->intval = (s64)cur * vol;
+		break;
+	}
 
 	case POWER_SUPPLY_PROP_CHARGE_NOW:
 		ret = sc27xx_fgu_get_clbcnt(data, &value);
@@ -826,7 +841,7 @@ static int sc27xx_fgu_set_property(struct power_supply *psy,
 		ret = 0;
 		break;
 
-	case POWER_SUPPLY_PROP_ENERGY_FULL_DESIGN:
+	case POWER_SUPPLY_PROP_CHARGE_FULL:
 		data->total_cap = val->intval / 1000;
 		ret = 0;
 		break;
@@ -845,7 +860,7 @@ static int sc27xx_fgu_property_is_writeable(struct power_supply *psy,
 {
 	return psp == POWER_SUPPLY_PROP_CAPACITY ||
 		psp == POWER_SUPPLY_PROP_CALIBRATE ||
-		psp == POWER_SUPPLY_PROP_ENERGY_FULL_DESIGN;
+		psp == POWER_SUPPLY_PROP_CHARGE_FULL;
 }
 
 static enum power_supply_property sc27xx_fgu_props[] = {
@@ -862,7 +877,8 @@ static enum power_supply_property sc27xx_fgu_props[] = {
 	POWER_SUPPLY_PROP_CURRENT_NOW,
 	POWER_SUPPLY_PROP_CURRENT_AVG,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
-	POWER_SUPPLY_PROP_ENERGY_FULL_DESIGN,
+	POWER_SUPPLY_PROP_CHARGE_FULL,
+	POWER_SUPPLY_PROP_POWER_NOW,
 	POWER_SUPPLY_PROP_CALIBRATE,
 	POWER_SUPPLY_PROP_CHARGE_NOW
 };
