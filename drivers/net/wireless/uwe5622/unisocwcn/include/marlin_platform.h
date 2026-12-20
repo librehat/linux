@@ -22,8 +22,12 @@
 #include <linux/types.h>
 #include <linux/notifier.h>
 
+#ifndef FALSE
 #define FALSE								(0)
+#endif
+#ifndef TRUE
 #define TRUE								(1)
+#endif
 
 typedef int (*marlin_reset_callback) (void *para);
 extern marlin_reset_callback marlin_reset_func;

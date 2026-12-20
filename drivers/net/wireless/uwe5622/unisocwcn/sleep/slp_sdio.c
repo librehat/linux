@@ -34,12 +34,12 @@ static void req_slp_isr(void)
 	mutex_lock(&(slp_mgr->drv_slp_lock));
 	/* allow sleep */
 	if (slp_mgr->active_module == 0) {
-		SLP_MGR_INFO("allow sleep\n");
+		SLP_MGR_DBG("allow sleep\n");
 		slp_allow_sleep();
 
 		atomic_set(&(slp_mgr->cp2_state), STAY_SLPING);
 	} else {
-		SLP_MGR_INFO("forbid slp module-0x%x\n",
+		SLP_MGR_DBG("forbid slp module-0x%x\n",
 			slp_mgr->active_module);
 	}
 	mutex_unlock(&(slp_mgr->drv_slp_lock));
@@ -51,10 +51,10 @@ static void wakeup_ack_isr(void)
 
 	slp_mgr = slp_get_info();
 	if (STAY_SLPING == (atomic_read(&(slp_mgr->cp2_state)))) {
-		SLP_MGR_INFO("wakeup ack");
+		SLP_MGR_DBG("wakeup ack");
 		complete(&(slp_mgr->wakeup_ack_completion));
 	} else
-		SLP_MGR_INFO("discard wakeup ack");
+		SLP_MGR_DBG("discard wakeup ack");
 }
 
 int slp_pub_int_RegCb(void)

@@ -234,10 +234,7 @@ EXPORT_SYMBOL(sdio_ap_int_cp0);
 int sdio_pub_int_RegCb(enum PUB_INT_BIT bit,
 		PUB_INT_ISR isr_handler)
 {
-	if (sdio_int.pub_int_num <= 0)
-		return 0;
-
-	if (isr_handler == NULL) {
+	if ((unsigned int)bit >= PUB_INT_MAX || isr_handler == NULL) {
 		SLP_MGR_ERR("pub_int_RegCb error !!");
 		return -1;
 	}

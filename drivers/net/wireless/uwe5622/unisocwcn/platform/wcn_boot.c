@@ -31,6 +31,7 @@
 #include <linux/regulator/consumer.h>
 #include <linux/regmap.h>
 #include <linux/slab.h>
+#include <linux/spi/spi.h>
 #include <linux/string.h>
 #include <linux/unistd.h>
 #include <linux/vmalloc.h>
@@ -236,6 +237,14 @@ struct wcn_clock_info {
 #endif
 };
 
+struct wcn_pmic_bound_reg {
+	u32 reg;
+	u32 mask;
+	u32 dis_val;
+	u32 en_val;
+	bool valid;
+};
+
 struct marlin_device {
 	struct device *dev;
 	struct wcn_clock_info clk_xtal_26m;
@@ -283,6 +292,10 @@ struct marlin_device {
 	bool no_power_off;
 	bool bound_avdd12;
 	bool bound_dcxo18;
+	struct regmap *pmic_regmap;
+	struct wcn_pmic_bound_reg avdd12_parent_bound;
+	struct wcn_pmic_bound_reg avdd12_bound_wbreq;
+	struct wcn_pmic_bound_reg avdd33_bound_wbreq;
 	bool wait_ge2;
 	bool is_btwf_in_sysfs;
 	bool is_gnss_in_sysfs;
@@ -1870,6 +1883,52 @@ static int marlin_parse_dt(struct platform_device *pdev)
 		if (PTR_ERR(marlin_dev->clk_enable) == -EPROBE_DEFER)
 			return -EPROBE_DEFER;
 		marlin_dev->clk_enable = NULL;
+	}
+
+	{
+		struct device_node *pmic_np;
+		static const char * const bound_names[] = {
+			"avdd12-parent-bound-chip",
+			"avdd12-bound-wbreq",
+			"avdd33-bound-wbreq",
+		};
+		struct wcn_pmic_bound_reg *bound_regs[] = {
+			&marlin_dev->avdd12_parent_bound,
+			&marlin_dev->avdd12_bound_wbreq,
+			&marlin_dev->avdd33_bound_wbreq,
+		};
+		u32 vals[4];
+		int i;
+
+		pmic_np = of_parse_phandle(np, "sprd,pmic", 0);
+		if (pmic_np) {
+			struct device *pmic_dev;
+
+			pmic_dev = bus_find_device_by_of_node(&spi_bus_type,
+							      pmic_np);
+			of_node_put(pmic_np);
+			if (!pmic_dev) {
+				WCN_INFO("pmic spi device not ready, defer\n");
+				return -EPROBE_DEFER;
+			}
+			marlin_dev->pmic_regmap = dev_get_regmap(pmic_dev, NULL);
+			put_device(pmic_dev);
+			if (!marlin_dev->pmic_regmap) {
+				WCN_INFO("pmic regmap not ready, defer\n");
+				return -EPROBE_DEFER;
+			}
+		}
+
+		for (i = 0; i < ARRAY_SIZE(bound_names); i++) {
+			if (!of_property_read_u32_array(np, bound_names[i],
+							vals, 4)) {
+				bound_regs[i]->reg = vals[0];
+				bound_regs[i]->mask = vals[1];
+				bound_regs[i]->dis_val = vals[2];
+				bound_regs[i]->en_val = vals[3];
+				bound_regs[i]->valid = true;
+			}
+		}
 	}
 #endif
 
@@ -3519,6 +3578,44 @@ static int pmic_bound_xtl_assert(unsigned int enable)
 			   enable);
 	regmap_read(reg_map, ANA_REG_GLB_LDO_XTL_EN10, &val);
 	WCN_INFO("after XTL_EN10 =0x%x\n", val);
+#endif
+#ifdef CONFIG_SPRD_BOARD
+	if (marlin_dev && marlin_dev->pmic_regmap) {
+		const struct {
+			const char *name;
+			const struct wcn_pmic_bound_reg *entry;
+		} regs[] = {
+			{ "avdd12-parent-bound-chip", &marlin_dev->avdd12_parent_bound },
+			{ "avdd12-bound-wbreq", &marlin_dev->avdd12_bound_wbreq },
+			{ "avdd33-bound-wbreq", &marlin_dev->avdd33_bound_wbreq },
+		};
+		int i;
+
+		for (i = 0; i < ARRAY_SIZE(regs); i++) {
+			const struct wcn_pmic_bound_reg *r = regs[i].entry;
+			unsigned int readback = 0;
+			int ret;
+
+			if (!r->valid)
+				continue;
+
+			ret = regmap_update_bits(marlin_dev->pmic_regmap,
+						 r->reg, r->mask,
+						 enable ? r->en_val : r->dis_val);
+			if (ret) {
+				WCN_INFO("%s:%u %s reg=0x%x write err=%d\n",
+					 __func__, enable, regs[i].name,
+					 r->reg, ret);
+				continue;
+			}
+			ret = regmap_read(marlin_dev->pmic_regmap,
+					  r->reg, &readback);
+			WCN_INFO("%s:%u %s reg=0x%x mask=0x%x val=0x%x readback=0x%x%s\n",
+				 __func__, enable, regs[i].name, r->reg, r->mask,
+				 enable ? r->en_val : r->dis_val, readback,
+				 ret ? " (read err)" : "");
+		}
+	}
 #endif
 	return 0;
 }
