@@ -7,6 +7,7 @@
 
 #include <linux/clk.h>
 #include <linux/delay.h>
+#include <linux/pm_runtime.h>
 #include <linux/reset.h>
 #include <media/v4l2-device.h>
 #include <media/v4l2-event.h>
@@ -54,25 +55,34 @@ void sprd_dcam_sof(struct sprd_dcam *dcam)
 static int sprd_dcam_s_power(struct v4l2_subdev *sd, int enable)
 {
 	struct sprd_dcam *dcam = container_of(sd, struct sprd_dcam, subdev);
+	struct device *dev = &dcam->camsys->pdev->dev;
 	int ret;
 
 	dev_dbg(dcam->dev, "%s(%d)\n", __func__, enable);
 
 	if (enable) {
-		ret = clk_prepare_enable(dcam->camsys->dcam_axi_clk);
+		ret = pm_runtime_resume_and_get(dev);
 		if (ret)
 			return ret;
+		ret = clk_prepare_enable(dcam->camsys->dcam_axi_clk);
+		if (ret)
+			goto err_pm_put;
 		ret = clk_prepare_enable(dcam->camsys->dcam_clk);
 		if (ret) {
 			clk_disable_unprepare(dcam->camsys->dcam_axi_clk);
-			return ret;
+			goto err_pm_put;
 		}
 	} else {
 		clk_disable_unprepare(dcam->camsys->dcam_clk);
 		clk_disable_unprepare(dcam->camsys->dcam_axi_clk);
+		pm_runtime_put(dev);
 	}
 
 	return 0;
+
+err_pm_put:
+	pm_runtime_put(dev);
+	return ret;
 }
 
 static int sprd_dcam_s_stream(struct v4l2_subdev *sd, int enable)

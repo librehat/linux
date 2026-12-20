@@ -12,6 +12,7 @@
 #include <linux/of_graph.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <media/v4l2-mc.h>
 #include <media/v4l2-fwnode.h>
 
@@ -382,6 +383,10 @@ static int sprd_camsys_probe(struct platform_device *pdev)
 		}
 		sn->registered = true;
 	}
+
+	ret = devm_pm_runtime_enable(&pdev->dev);
+	if (ret)
+		goto err_unregister_notifiers;
 
 	dev_info(&pdev->dev, "registered camera subsystem\n");
 
