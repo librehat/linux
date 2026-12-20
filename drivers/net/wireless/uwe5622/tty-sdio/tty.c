@@ -276,7 +276,9 @@ static int mtty_rx_cb(int chn, struct mbuf_t *head, struct mbuf_t *tail, int num
 		bt_host_data_save((unsigned char *)head->buf + BT_SDIO_HEAD_LEN, block_size, BT_DATA_IN);
 	}
 
+#ifdef WOBLE_FUN
 	woble_data_recv((unsigned char *)head->buf + BT_SDIO_HEAD_LEN, block_size);
+#endif
 
 	if (atomic_read(&mtty_dev->state) == MTTY_STATE_CLOSE) {
 		pr_err("%s mtty bt is closed abnormally\n", __func__);
@@ -739,7 +741,9 @@ static int  mtty_probe(struct platform_device *pdev)
 
 	rfkill_bluetooth_init(pdev);
 	bluesleep_init();
+#ifdef WOBLE_FUN
 	woble_init();
+#endif
 
 	marlin_reset_callback_register(MARLIN_BLUETOOTH, &bluetooth_reset_block);
 
