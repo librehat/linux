@@ -276,8 +276,12 @@
 	sprd-marlin3 {
 		compatible = "sprd,marlin3";
 		sdhci-name = <&sdio1>;
+		sprd,pmic = <&sc2730_pmic>;
 		avdd12-supply = <&vddwcn>;
+		avdd12-parent-bound-chip = <0x1a4c 0x01 0x00 0x01>;
+		avdd12-bound-wbreq = <0x1ac8 0x1000 0x00 0x1000>;
 		avdd33-supply = <&vddwifipa>;
+		avdd33-bound-wbreq = <0x1acc 0x04 0x00 0x04>;
 		dcxo18-supply = <&vddsim2>;
 		rfcustom-supply = <&vddkpled>;
 		clocks = <&aon_clk CLK_AUX0>, <&ext_32k>, <&aonapb_gate CLK_AUX0_EB>;
