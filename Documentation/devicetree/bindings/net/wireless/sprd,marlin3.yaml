@@ -111,6 +111,28 @@ properties:
     type: boolean
     description: Hardware-bound dcxo18 regulator control
 
+  sprd,pmic:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Phandle to the SC27xx PMIC SPI device used for WBREQ LDO binding
+
+  avdd12-parent-bound-chip:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    minItems: 4
+    maxItems: 4
+    description: PMIC reg/mask/disable/enable tuple binding avdd12 parent to chip enable
+
+  avdd12-bound-wbreq:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    minItems: 4
+    maxItems: 4
+    description: PMIC reg/mask/disable/enable tuple binding avdd12 to WBREQ sleep pin
+
+  avdd33-bound-wbreq:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    minItems: 4
+    maxItems: 4
+    description: PMIC reg/mask/disable/enable tuple binding avdd33 to WBREQ sleep pin
+
 required:
   - compatible
   - sdhci-name
