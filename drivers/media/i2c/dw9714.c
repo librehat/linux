@@ -38,6 +38,7 @@ struct dw9714_device {
 	struct v4l2_ctrl_handler ctrls_vcm;
 	struct v4l2_subdev sd;
 	u16 current_val;
+	bool powered;
 	struct regulator *vcc;
 	struct gpio_desc *powerdown_gpio;
 };
@@ -68,10 +69,34 @@ static int dw9714_i2c_write(struct i2c_client *client, u16 data)
 static int dw9714_t_focus_vcm(struct dw9714_device *dw9714_dev, u16 val)
 {
 	struct i2c_client *client = v4l2_get_subdevdata(&dw9714_dev->sd);
+	int ret;
 
-	dw9714_dev->current_val = val;
+	if (val > 0) {
+		if (!dw9714_dev->powered) {
+			ret = pm_runtime_resume_and_get(&client->dev);
+			if (ret < 0)
+				return ret;
+			dw9714_dev->powered = true;
+		}
 
-	return dw9714_i2c_write(client, DW9714_VAL(val, DW9714_DEFAULT_S));
+		ret = dw9714_i2c_write(client, DW9714_VAL(val, DW9714_DEFAULT_S));
+		if (!ret)
+			dw9714_dev->current_val = val;
+
+		return ret;
+	}
+
+	if (!dw9714_dev->powered) {
+		dw9714_dev->current_val = 0;
+		return 0;
+	}
+
+	ret = dw9714_i2c_write(client, DW9714_VAL(0, DW9714_DEFAULT_S));
+	dw9714_dev->current_val = 0;
+	dw9714_dev->powered = false;
+	pm_runtime_put(&client->dev);
+
+	return ret;
 }
 
 static int dw9714_set_ctrl(struct v4l2_ctrl *ctrl)
@@ -86,23 +111,6 @@ static int dw9714_set_ctrl(struct v4l2_ctrl *ctrl)
 
 static const struct v4l2_ctrl_ops dw9714_vcm_ctrl_ops = {
 	.s_ctrl = dw9714_set_ctrl,
-};
-
-static int dw9714_open(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
-{
-	return pm_runtime_resume_and_get(sd->dev);
-}
-
-static int dw9714_close(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
-{
-	pm_runtime_put(sd->dev);
-
-	return 0;
-}
-
-static const struct v4l2_subdev_internal_ops dw9714_int_ops = {
-	.open = dw9714_open,
-	.close = dw9714_close,
 };
 
 static const struct v4l2_subdev_core_ops dw9714_core_ops = {
@@ -191,7 +199,6 @@ static int dw9714_probe(struct i2c_client *client)
 	v4l2_i2c_subdev_init(&dw9714_dev->sd, client, &dw9714_ops);
 	dw9714_dev->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE |
 				V4L2_SUBDEV_FL_HAS_EVENTS;
-	dw9714_dev->sd.internal_ops = &dw9714_int_ops;
 
 	rval = dw9714_init_controls(dw9714_dev);
 	if (rval)
