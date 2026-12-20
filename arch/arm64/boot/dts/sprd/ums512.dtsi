@@ -464,6 +464,19 @@
 			interrupts = <GIC_SPI 72 IRQ_TYPE_LEVEL_HIGH>;
 		};
 
+		aon_timer0: timer@32050000 {
+			compatible = "sprd,sc9860-timer";
+			reg = <0 0x32050000 0 0x20>;
+			interrupts = <GIC_SPI 71 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&ext_32k>;
+		};
+
+		aon_timer1: timer@32050020 {
+			compatible = "sprd,sc9860-suspend-timer";
+			reg = <0 0x32050020 0 0x20>;
+			clocks = <&ext_32k>;
+		};
+
 		top_dvfs_apb_regs: syscon@322a0000 {
 			compatible = "sprd,ums512-glbregs", "syscon",
 				     "simple-mfd";
