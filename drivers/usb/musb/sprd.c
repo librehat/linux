@@ -176,9 +176,12 @@ static irqreturn_t sprd_musb_interrupt(int irq, void *__hci)
 	u32 int_dma;
 
 	spin_lock_irqsave(&musb->lock, flags);
-	musb->int_usb = musb_readb(musb->mregs, MUSB_INTRUSB);
-	musb->int_rx = musb_readw(musb->mregs, MUSB_INTRRX);
-	musb->int_tx = musb_readw(musb->mregs, MUSB_INTRTX);
+	musb->int_usb = musb_readb(musb->mregs, MUSB_INTRUSB) &
+			musb_readb(musb->mregs, MUSB_INTRUSBE);
+	musb->int_rx = musb_readw(musb->mregs, MUSB_INTRRX) &
+		       musb_readw(musb->mregs, MUSB_INTRRXE);
+	musb->int_tx = musb_readw(musb->mregs, MUSB_INTRTX) &
+		       musb_readw(musb->mregs, MUSB_INTRTXE);
 
 	int_dma = musb_readl(musb->mregs, MUSB_DMA_INTR_MASK_STATUS);
 

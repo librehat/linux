@@ -8,6 +8,7 @@
  *  Copyright 2005 Mentor Graphics Corporation
  *  Copyright (C) 2005-2007 by Texas Instruments
  */
+#include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
@@ -218,14 +219,10 @@ static int dma_channel_abort(struct dma_channel *channel)
 	struct musb *musb = musb_channel->controller->private_data;
 
 	u8 bchannel = musb_channel->idx;
-	int offset;
+	int offset, timeout = 1000;
 	u16 csr;
 
 	if (channel->status == MUSB_DMA_STATUS_BUSY) {
-		musb_writel(mbase, MUSB_DMA_CHN_PAUSE(bchannel),
-			    musb_readl(mbase, MUSB_DMA_CHN_PAUSE(bchannel)) | CHN_CLR);
-		musb_writel(mbase, MUSB_DMA_CHN_CFG(bchannel), 0);
-
 		if (musb_channel->transmit) {
 			offset = musb->io.ep_offset(musb_channel->epnum,
 						MUSB_TXCSR);
@@ -250,6 +247,24 @@ static int dma_channel_abort(struct dma_channel *channel)
 			musb_writew(mbase, offset, csr);
 		}
 
+		musb_writel(mbase, MUSB_DMA_CHN_PAUSE(bchannel),
+			    musb_readl(mbase, MUSB_DMA_CHN_PAUSE(bchannel)) | CHN_CLR);
+
+		while (timeout-- > 0) {
+			if ((musb_readl(mbase, MUSB_DMA_CHN_PAUSE(bchannel)) &
+			     CHN_CLR_STATUS) ||
+			    (musb_readl(mbase, MUSB_DMA_CHN_INTR(bchannel)) &
+			     CHN_CLEAR_INT_MASK_STATUS))
+				break;
+			udelay(1);
+		}
+
+		musb_writel(mbase, MUSB_DMA_CHN_PAUSE(bchannel), 0);
+		musb_writel(mbase, MUSB_DMA_CHN_CFG(bchannel), 0);
+		musb_writel(mbase, MUSB_DMA_CHN_INTR(bchannel),
+			    CHN_LLIST_INT_CLR | CHN_START_INT_CLR |
+			    CHN_FRAG_INT_CLR | CHN_BLK_INT_CLR |
+			    CHN_USBRX_LAST_INT_CLR);
 		musb_writel(mbase, MUSB_DMA_CHN_LLIST_PTR(bchannel), 0);
 		musb_writel(mbase, MUSB_DMA_CHN_ADDR(bchannel), 0);
 		musb_writel(mbase, MUSB_DMA_CHN_ADDR_H(bchannel), 0);
@@ -367,7 +382,8 @@ irqreturn_t sprd_musb_dma_interrupt(struct musb *musb, u32 int_hsdma)
 
 			if (intr & CHN_CLEAR_INT_MASK_STATUS) {
 				musb_writel(mbase, MUSB_DMA_CHN_PAUSE(bchannel), 0);
-				musb_writel(mbase, MUSB_DMA_CHN_CFG(bchannel), 0);
+				if (musb_channel->channel.status != MUSB_DMA_STATUS_BUSY)
+					musb_writel(mbase, MUSB_DMA_CHN_CFG(bchannel), 0);
 			}
 
 			if (intr & CHN_LLIST_INT_MASK_STATUS) {
@@ -376,7 +392,8 @@ irqreturn_t sprd_musb_dma_interrupt(struct musb *musb, u32 int_hsdma)
 					CHN_USBRX_LAST_INT_CLR;
 				musb_writel(mbase, MUSB_DMA_CHN_INTR(bchannel), intr);
 
-				sprd_musb_dma_complete(musb, musb_channel);
+				if (musb_channel->channel.status == MUSB_DMA_STATUS_BUSY)
+					sprd_musb_dma_complete(musb, musb_channel);
 			}
 		}
 	}
