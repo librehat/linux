@@ -106,9 +106,7 @@ static inline void map_dma_buffer(struct musb_request *request,
 static inline void unmap_dma_buffer(struct musb_request *request,
 				struct musb *musb)
 {
-	struct musb_ep *musb_ep = request->ep;
-
-	if (!is_buffer_mapped(request) || !musb_ep->dma)
+	if (!is_buffer_mapped(request))
 		return;
 
 	if (request->request.dma == DMA_ADDR_INVALID) {
@@ -1333,6 +1331,7 @@ static int musb_gadget_queue(struct usb_ep *ep, struct usb_request *req,
 			dev_err(musb->controller, "%s resume work: %i\n",
 				__func__, status);
 			list_del(&request->list);
+			unmap_dma_buffer(request, musb);
 		}
 	}
 
