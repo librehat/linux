@@ -2295,6 +2295,8 @@ static int bmi323_core_runtime_resume(struct device *dev)
 }
 
 const struct dev_pm_ops bmi323_core_pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(bmi323_core_runtime_suspend,
+			    bmi323_core_runtime_resume)
 	RUNTIME_PM_OPS(bmi323_core_runtime_suspend,
 		       bmi323_core_runtime_resume, NULL)
 };
