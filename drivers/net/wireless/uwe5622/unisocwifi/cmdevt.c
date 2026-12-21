@@ -276,8 +276,16 @@ int sprdwl_cmd_init(void)
 	return 0;
 }
 
+extern struct sprdwl_intf_ops g_intf_ops;
+
 void sprdwl_cmd_wake_upall(void)
 {
+#ifdef UNISOC_WIFI_PS
+	struct sprdwl_intf *intf = (struct sprdwl_intf *)g_intf_ops.intf;
+
+	if (intf)
+		complete_all(&intf->suspend_completed);
+#endif
 	complete(&g_sprdwl_cmd.completed);
 }
 
@@ -336,7 +344,6 @@ void sprdwl_cmd_deinit(void)
 #endif
 }
 
-extern struct sprdwl_intf_ops g_intf_ops;
 static int sprdwl_cmd_lock(struct sprdwl_cmd *cmd)
 {
 	struct sprdwl_intf *intf = (struct sprdwl_intf *)g_intf_ops.intf;
@@ -353,17 +360,28 @@ static int sprdwl_cmd_lock(struct sprdwl_cmd *cmd)
 		       atomic_read(&cmd->refcnt));
 		return -1;
 	}
-	mutex_lock(&cmd->cmd_lock);
-	if (intf->priv->is_suspending == 0)
-		__pm_stay_awake(cmd->wake_lock);
 
 #ifdef UNISOC_WIFI_PS
-	if (SPRDWL_PS_SUSPENDED == intf->suspend_mode) {
-		reinit_completion(&intf->suspend_completed);
+retry:
+	while (READ_ONCE(intf->suspend_mode) == SPRDWL_PS_SUSPENDED) {
 		wait_for_completion(&intf->suspend_completed);
 		wl_info("wait for completion\n");
+		if (atomic_read(&cmd->refcnt) >= SPRDWL_CMD_EXIT_VAL ||
+		    intf->exit) {
+			atomic_dec(&cmd->refcnt);
+			return -1;
+		}
 	}
 #endif
+	mutex_lock(&cmd->cmd_lock);
+#ifdef UNISOC_WIFI_PS
+	if (unlikely(READ_ONCE(intf->suspend_mode) == SPRDWL_PS_SUSPENDED)) {
+		mutex_unlock(&cmd->cmd_lock);
+		goto retry;
+	}
+#endif
+	if (intf->priv->is_suspending == 0)
+		__pm_stay_awake(cmd->wake_lock);
 
 	wl_debug("cmd->refcnt=%x\n", atomic_read(&cmd->refcnt));
 
@@ -2458,14 +2476,19 @@ void sprdwl_work_host_wakeup_fw(struct sprdwl_vif *vif)
 	misc_work = sprdwl_alloc_work(0);
 	if (!misc_work) {
 		wl_err("%s out of memory\n", __func__);
+		sprdwcn_bus_allow_sleep(WIFI);
 		return;
 	}
 	if (!vif) {
 		wl_err("%s vif is null!\n", __func__);
+		kfree(misc_work);
+		sprdwcn_bus_allow_sleep(WIFI);
 		return;
 	}
 	if (!vif->priv) {
 		wl_err("%s priv is null!\n", __func__);
+		kfree(misc_work);
+		sprdwcn_bus_allow_sleep(WIFI);
 		return;
 	}
 	misc_work->vif = vif;
@@ -2486,8 +2509,10 @@ int sprdwl_cmd_host_wakeup_fw(struct sprdwl_priv *priv, u8 ctx_id)
 
 	msg = sprdwl_cmd_getbuf(priv, sizeof(*p), ctx_id,
 				SPRDWL_HEAD_RSP, WIFI_CMD_POWER_SAVE);
-	if (!msg)
+	if (!msg) {
+		sprdwcn_bus_allow_sleep(WIFI);
 		return -ENOMEM;
+	}
 
 	p = (struct sprdwl_cmd_power_save *)msg->data;
 	p->sub_type = SPRDWL_HOST_WAKEUP_FW;
@@ -2506,6 +2531,7 @@ int sprdwl_cmd_host_wakeup_fw(struct sprdwl_priv *priv, u8 ctx_id)
 		wl_err("host wakeup fw cmd failed, ret=%d\n", ret);
 	}
 
+	sprdwcn_bus_allow_sleep(WIFI);
 	return ret;
 }
 

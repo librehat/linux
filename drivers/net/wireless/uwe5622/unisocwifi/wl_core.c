@@ -678,6 +678,26 @@ static int sprdwl_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_core_init;
 
+	{
+		struct device *bus_dev = sprdwcn_bus_get_dev();
+
+		if (bus_dev) {
+			get_device(bus_dev);
+			if (device_link_add(&pdev->dev, bus_dev,
+					    DL_FLAG_STATELESS)) {
+				intf->bus_dev = bus_dev;
+				wl_info("%s: linked PM consumer %s to supplier %s\n",
+					__func__, dev_name(&pdev->dev),
+					dev_name(bus_dev));
+			} else {
+				wl_warn("%s: failed to link PM consumer %s to supplier %s\n",
+					__func__, dev_name(&pdev->dev),
+					dev_name(bus_dev));
+				put_device(bus_dev);
+			}
+		}
+	}
+
 #if defined FPGA_LOOPBACK_TEST
 	intf->loopback_n = 0;
 	sprdwl_intf_tx_data_fpga_test(intf, NULL, 0);
@@ -719,6 +739,11 @@ static int sprdwl_remove(struct platform_device *pdev)
 #endif
 
 	sprdwl_debugfs_deinit();
+	if (intf->bus_dev) {
+		device_link_remove(&pdev->dev, intf->bus_dev);
+		put_device(intf->bus_dev);
+		intf->bus_dev = NULL;
+	}
 	sprdwl_core_deinit(priv);
 	sprdwl_tx_deinit(intf);
 	sprdwl_rx_deinit(intf);

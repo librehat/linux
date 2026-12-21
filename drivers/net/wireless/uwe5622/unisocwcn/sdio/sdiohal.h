@@ -468,6 +468,8 @@ int sdiohal_misc_init(void);
 void sdiohal_misc_deinit(void);
 
 /* sdiohal main.c */
+struct device;
+struct device *sdiohal_get_dev(void);
 void sdiohal_sdio_tx_status(void);
 unsigned int sdiohal_get_trans_pac_num(void);
 int sdiohal_sdio_pt_write(unsigned char *src, unsigned int datalen);

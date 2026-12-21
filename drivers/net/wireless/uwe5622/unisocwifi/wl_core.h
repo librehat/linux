@@ -131,6 +131,7 @@ struct tdls_flow_count_para {
 struct sprdwl_priv;
 struct sprdwl_intf {
 	struct platform_device *pdev;
+	struct device *bus_dev;
 	/* priv use void *, after MCC adn priv->flags,
 	 * and change txrx intf pass priv to void later
 	 */

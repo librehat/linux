@@ -177,6 +177,7 @@ static struct sprdwcn_bus_ops sdiohal_bus_ops = {
 	.get_irq_type = sdiohal_get_irq_type,
 	.get_blk_size = sdiohal_get_blk_size,
 	.get_hif_type = sdio_get_hif_type,
+	.get_dev = sdiohal_get_dev,
 	.driver_register = sdiohal_driver_register,
 	.driver_unregister = sdiohal_driver_unregister,
 	.allow_sleep = sdiohal_cp_allow_sleep,

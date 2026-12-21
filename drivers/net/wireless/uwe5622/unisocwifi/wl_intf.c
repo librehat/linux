@@ -16,6 +16,7 @@
  */
 
 #include <linux/ip.h>
+#include <linux/delay.h>
 #include "sprdwl.h"
 #include "wl_intf.h"
 #include "intf_ops.h"
@@ -1287,8 +1288,8 @@ static int sprdwl_suspend_resume_handle(int chn, int mode)
 	}
 
 	if (0 == mode_found) {
-		wl_err("%s suspend failed, mode not found\n", __func__);
-		return -EBUSY;
+		wl_info("%s mode not found, skipping\n", __func__);
+		return 0;
 	}
 
 	vif = mode_to_vif(priv, sprdwl_mode);
@@ -1299,17 +1300,28 @@ static int sprdwl_suspend_resume_handle(int chn, int mode)
 	}
 
 	if (mode == 0) {
-		if (atomic_read(&tx_msg->tx_list_qos_pool.ref) > 0 ||
+		int wait_cnt = 0;
+
+		while ((atomic_read(&tx_msg->tx_list_qos_pool.ref) > 0 ||
 			atomic_read(&tx_msg->tx_list_cmd.ref) > 0 ||
 			!list_empty(&tx_msg->xmit_msg_list.to_send_list) ||
-			!list_empty(&tx_msg->xmit_msg_list.to_free_list)) {
+			!list_empty(&tx_msg->xmit_msg_list.to_free_list)) &&
+		       wait_cnt < 100) {
+			tx_up(tx_msg);
+			usleep_range(1000, 2000);
+			wait_cnt++;
+		}
+		if (atomic_read(&tx_msg->tx_list_qos_pool.ref) > 0 ||
+		    atomic_read(&tx_msg->tx_list_cmd.ref) > 0 ||
+		    !list_empty(&tx_msg->xmit_msg_list.to_send_list) ||
+		    !list_empty(&tx_msg->xmit_msg_list.to_free_list)) {
 			wl_info("%s, %d,Q not empty suspend not allowed\n",
 				__func__, __LINE__);
 			sprdwl_put_vif(vif);
 			return -EBUSY;
 		}
 		priv->wakeup_tracer.resume_flag = 0;
-		intf->suspend_mode = SPRDWL_PS_SUSPENDING;
+		WRITE_ONCE(intf->suspend_mode, SPRDWL_PS_SUSPENDING);
 		getnstimeofday(&time);
 		intf->sleep_time = timespec_to_ns(&time);
 		priv->is_suspending = 1;
@@ -1318,14 +1330,18 @@ static int sprdwl_suspend_resume_handle(int chn, int mode)
 					SPRDWL_SUSPEND_RESUME,
 					0);
 		if (ret == 0) {
-			intf->suspend_mode = SPRDWL_PS_SUSPENDED;
+#ifdef UNISOC_WIFI_PS
+			reinit_completion(&intf->suspend_completed);
+			smp_wmb();
+#endif
+			WRITE_ONCE(intf->suspend_mode, SPRDWL_PS_SUSPENDED);
 #ifdef UNISOC_WIFI_PS
 			sprdwcn_bus_allow_sleep(WIFI);
 			wl_info("sprdwcn bus allow sleep\n");
 #endif
+		} else {
+			WRITE_ONCE(intf->suspend_mode, SPRDWL_PS_RESUMED);
 		}
-		else
-			intf->suspend_mode = SPRDWL_PS_RESUMED;
 		sprdwl_put_vif(vif);
 		return ret;
 	} else if (mode == 1) {
@@ -1333,11 +1349,8 @@ static int sprdwl_suspend_resume_handle(int chn, int mode)
 		sprdwcn_bus_sleep_wakeup(WIFI);
 		wl_info("sprdwcn bus wake up\n");
 #endif
-		intf->suspend_mode = SPRDWL_PS_RESUMING;
+		WRITE_ONCE(intf->suspend_mode, SPRDWL_PS_RESUMING);
 		priv->wakeup_tracer.resume_flag = 1;
-#ifdef UNISOC_WIFI_PS
-		complete(&intf->suspend_completed);
-#endif
 		getnstimeofday(&time);
 		intf->sleep_time = timespec_to_ns(&time) - intf->sleep_time;
 		ret = sprdwl_power_save(priv,
@@ -1347,6 +1360,10 @@ static int sprdwl_suspend_resume_handle(int chn, int mode)
 		wl_info("%s, %d,resume ret=%d, resume after %lu ms\n",
 			__func__, __LINE__,
 			ret, intf->sleep_time/1000000);
+#ifdef UNISOC_WIFI_PS
+		sprdwcn_bus_allow_sleep(WIFI);
+		complete_all(&intf->suspend_completed);
+#endif
 		sprdwl_put_vif(vif);
 		return ret;
 	}

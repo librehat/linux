@@ -1,6 +1,8 @@
 #ifndef __WCN_BUS_H__
 #define __WCN_BUS_H__
 
+#include <linux/stddef.h>
+
 #define CHN_MAX_NUM 32
 
 #ifdef CONFIG_WCN_SDIO
@@ -112,6 +114,8 @@ struct bus_puh_t {
 	unsigned int type:4;
 }; /* 32bits public header */
 
+struct device;
+
 struct sprdwcn_bus_ops {
 	int (*preinit)(void);
 	void (*deinit)(void);
@@ -173,6 +177,7 @@ struct sprdwcn_bus_ops {
 	void (*remove_card)(void);
 	/* for module to know hif_type */
 	int (*get_hif_type)(void);
+	struct device *(*get_dev)(void);
 	int (*driver_register)(void);
 	void (*driver_unregister)(void);
 	void (*allow_sleep)(enum slp_subsys subsys);
@@ -591,6 +596,17 @@ int sprdwcn_check_cp_ready(unsigned int addr, int timeout)
 		return 0;
 
 	return bus_ops->check_cp_ready(addr, timeout);
+}
+
+static inline
+struct device *sprdwcn_bus_get_dev(void)
+{
+	struct sprdwcn_bus_ops *bus_ops = get_wcn_bus_ops();
+
+	if (!bus_ops || !bus_ops->get_dev)
+		return NULL;
+
+	return bus_ops->get_dev();
 }
 
 static inline

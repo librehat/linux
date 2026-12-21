@@ -1095,7 +1095,8 @@ static void sprdwl_set_mac_addr(struct sprdwl_vif *vif, u8 *pending_addr,
 		ether_addr_copy(addr, priv->default_mac);
 		default_mac_valid = 1;
 	} else {
-		printk("no valid mac address!\n");
+		eth_random_addr(addr);
+		wl_info("no efuse mac address, using random mac %pM\n", addr);
 	}
 
 	switch (type) {

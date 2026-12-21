@@ -109,6 +109,16 @@ struct sdiohal_data_t *sdiohal_get_data(void)
 	return sdiohal_data;
 }
 
+struct device *sdiohal_get_dev(void)
+{
+	struct sdiohal_data_t *p_data = sdiohal_get_data();
+
+	if (!p_data || !p_data->sdio_func[FUNC_1])
+		return NULL;
+
+	return &p_data->sdio_func[FUNC_1]->dev;
+}
+
 unsigned char sdiohal_get_tx_mode(void)
 {
 	struct sdiohal_data_t *p_data = sdiohal_get_data();
