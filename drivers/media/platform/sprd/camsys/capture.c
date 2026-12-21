@@ -5,6 +5,7 @@
  * Copyright (C) 2025 Otto Pflüger
  */
 
+#include <media/v4l2-ctrls.h>
 #include <media/v4l2-ioctl.h>
 #include <media/v4l2-mc.h>
 #include <media/videobuf2-dma-contig.h>
@@ -270,6 +271,47 @@ err_flush:
 	return ret;
 }
 
+static void sprd_cap_park_ancillary_lenses(struct media_device *mdev,
+					   struct media_entity *entity)
+{
+	struct v4l2_subdev *lenses[4];
+	struct media_link *link;
+	unsigned int i, count = 0;
+
+	if (!mdev)
+		return;
+
+	mutex_lock(&mdev->graph_mutex);
+	list_for_each_entry(link, &entity->links, list) {
+		struct media_entity *anc;
+
+		if ((link->flags & MEDIA_LNK_FL_LINK_TYPE) !=
+		    MEDIA_LNK_FL_ANCILLARY_LINK)
+			continue;
+
+		anc = gobj_to_entity(link->gobj1);
+		if (anc == entity || !is_media_entity_v4l2_subdev(anc) ||
+		    anc->function != MEDIA_ENT_F_LENS)
+			continue;
+
+		if (count < ARRAY_SIZE(lenses))
+			lenses[count++] = media_entity_to_v4l2_subdev(anc);
+	}
+	mutex_unlock(&mdev->graph_mutex);
+
+	for (i = 0; i < count; i++) {
+		struct v4l2_ctrl *ctrl;
+
+		if (!lenses[i]->ctrl_handler)
+			continue;
+
+		ctrl = v4l2_ctrl_find(lenses[i]->ctrl_handler,
+				      V4L2_CID_FOCUS_ABSOLUTE);
+		if (ctrl)
+			v4l2_ctrl_s_ctrl(ctrl, 0);
+	}
+}
+
 static void sprd_cap_stop_streaming(struct vb2_queue *q)
 {
 	struct sprd_capture_vdev *cap = to_sprd_capture_vdev(q);
@@ -297,6 +339,8 @@ static void sprd_cap_stop_streaming(struct vb2_queue *q)
 			dev_err(cap->queue.dev,
 				"subdev %s failed to stop: %d\n", subdev->name,
 				ret);
+
+		sprd_cap_park_ancillary_lenses(vdev->v4l2_dev->mdev, entity);
 	}
 
 	v4l2_pipeline_pm_put(&vdev->entity);
