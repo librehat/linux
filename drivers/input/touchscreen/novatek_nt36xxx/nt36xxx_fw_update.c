@@ -401,7 +401,7 @@ static int32_t update_firmware_request(const char *filename)
 			ts->fw_ver_bin[3] = fw_entry->data[FW_BIN_VER_OFFSET];
 			ts->fw_ver_bin_bar = fw_entry->data[FW_BIN_VER_BAR_OFFSET];
 
-			input_err(true, &ts->client->dev, "%s: fw_ver_bin = %02X%02X%02X%02X\n", __func__,
+			input_info(true, &ts->client->dev, "%s: fw_ver_bin = %02X%02X%02X%02X\n", __func__,
 				ts->fw_ver_bin[0], ts->fw_ver_bin[1], ts->fw_ver_bin[2], ts->fw_ver_bin[3]);
 			break;
 		}
@@ -642,7 +642,7 @@ static int32_t nvt_write_firmware(const u8 *fwdata, size_t fwsize, uint8_t full)
 	int32_t ret = 0;
 
 	memset(fwbuf, 0, (NVT_TRANSFER_LEN+1));
-	input_err(true, &ts->client->dev, "full download = %d\n", full);
+	input_info(true, &ts->client->dev, "full download = %d\n", full);
 
 	for (list = 0; list < partition; list++) {
 		/* initialize variable */

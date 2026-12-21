@@ -548,7 +548,7 @@ void nvt_tx_auto_copy_mode(void)
 	//---write TX_AUTO_COPY_EN cmds---
 	nvt_write_addr(ts->mmap->TX_AUTO_COPY_EN, 0x69);
 
-	input_err(true, &ts->client->dev, "tx auto copy mode enable\n");
+	input_info(true, &ts->client->dev, "tx auto copy mode enable\n");
 }
 
 /*******************************************************
@@ -2991,7 +2991,7 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 			goto err_int_request_failed;
 		} else {
 			nvt_irq_enable(false);
-			input_err(true, &ts->client->dev, "request irq %d succeed\n", client->irq);
+			input_info(true, &ts->client->dev, "request irq %d succeed\n", client->irq);
 		}
 	}
 
@@ -3127,7 +3127,7 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 	ts->aot_enable = 1;
 	input_err(true, &ts->client->dev, "Double click gesture default on in D85&FTY version.\n");
 #endif
-	input_err(true, &client->dev, "%s : end\n", __func__);
+	input_info(true, &client->dev, "%s : end\n", __func__);
 
 	return 0;
 /*Tab A8 code for SR-AX6300-01-373 by luxinjun at 2021/09/10 start*/
@@ -3913,6 +3913,7 @@ static const struct dev_pm_ops nvt_ts_dev_pm_ops = {
 
 static const struct spi_device_id nvt_ts_id[] = {
 	{ NVT_SPI_NAME, 0 },
+	{ "NVT-ts-spi-a8", 0 },
 	{ }
 };
 
