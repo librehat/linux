@@ -121,14 +121,17 @@ static int sprd_hsphy_power_on(struct phy *phy)
 		regmap_set_bits(hsphy->aon_apb, hsphy->data->cgm_reg1,
 				BIT_AON_APB_CGM_OTG_REF_EN);
 
+	if (hsphy->data->apb_eb1)
+		regmap_set_bits(hsphy->aon_apb, hsphy->data->apb_eb1,
+				BIT_AON_APB_ANA_EB);
+
 	regmap_clear_bits(hsphy->ana_regs, hsphy->data->pll_reg,
 			  BIT_ANLG_USB20_ISO_SW_EN);
 	regmap_clear_bits(hsphy->ana_regs, hsphy->data->pd_reg,
 			  BIT_ANLG_USB20_PS_PD_L | BIT_ANLG_USB20_PS_PD_S);
 
-	if (hsphy->data->apb_eb1)
-		regmap_set_bits(hsphy->aon_apb, hsphy->data->apb_eb1,
-				BIT_AON_APB_ANA_EB);
+	/* Allow the analog PHY and PLL to settle before asserting SOFTCONN. */
+	usleep_range(1000, 1500);
 
 	/* Ensure VBUS-valid and 16-bit UTMI width are active after reset */
 	regmap_set_bits(hsphy->aon_apb, hsphy->data->otg_test_reg,
