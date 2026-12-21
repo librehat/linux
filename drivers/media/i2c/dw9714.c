@@ -69,21 +69,27 @@ static int dw9714_i2c_write(struct i2c_client *client, u16 data)
 static int dw9714_t_focus_vcm(struct dw9714_device *dw9714_dev, u16 val)
 {
 	struct i2c_client *client = v4l2_get_subdevdata(&dw9714_dev->sd);
-	int ret;
+	int ret, step;
 
 	if (val > 0) {
-		if (!dw9714_dev->powered) {
+		bool was_powered = dw9714_dev->powered;
+
+		if (!was_powered) {
 			ret = pm_runtime_resume_and_get(&client->dev);
 			if (ret < 0)
 				return ret;
-			dw9714_dev->powered = true;
 		}
 
 		ret = dw9714_i2c_write(client, DW9714_VAL(val, DW9714_DEFAULT_S));
-		if (!ret)
-			dw9714_dev->current_val = val;
+		if (ret) {
+			if (!was_powered)
+				pm_runtime_put_sync(&client->dev);
+			return ret;
+		}
 
-		return ret;
+		dw9714_dev->powered = true;
+		dw9714_dev->current_val = val;
+		return 0;
 	}
 
 	if (!dw9714_dev->powered) {
@@ -91,10 +97,21 @@ static int dw9714_t_focus_vcm(struct dw9714_device *dw9714_dev, u16 val)
 		return 0;
 	}
 
-	ret = dw9714_i2c_write(client, DW9714_VAL(0, DW9714_DEFAULT_S));
+	ret = 0;
+	for (step = dw9714_dev->current_val & ~(DW9714_CTRL_STEPS - 1);
+	     step >= 0; step -= DW9714_CTRL_STEPS) {
+		ret = dw9714_i2c_write(client,
+				       DW9714_VAL(step, DW9714_DEFAULT_S));
+		if (ret)
+			break;
+		if (step > 0)
+			usleep_range(DW9714_CTRL_DELAY_US,
+				     DW9714_CTRL_DELAY_US + 10);
+	}
+
 	dw9714_dev->current_val = 0;
 	dw9714_dev->powered = false;
-	pm_runtime_put(&client->dev);
+	pm_runtime_put_sync(&client->dev);
 
 	return ret;
 }
@@ -261,13 +278,15 @@ static int __maybe_unused dw9714_vcm_suspend(struct device *dev)
 	if (pm_runtime_suspended(&client->dev))
 		return 0;
 
-	for (val = dw9714_dev->current_val & ~(DW9714_CTRL_STEPS - 1);
-	     val >= 0; val -= DW9714_CTRL_STEPS) {
-		ret = dw9714_i2c_write(client,
-				       DW9714_VAL(val, DW9714_DEFAULT_S));
-		if (ret)
-			dev_err_once(dev, "%s I2C failure: %d", __func__, ret);
-		usleep_range(DW9714_CTRL_DELAY_US, DW9714_CTRL_DELAY_US + 10);
+	if (dw9714_dev->current_val > 0) {
+		for (val = dw9714_dev->current_val & ~(DW9714_CTRL_STEPS - 1);
+		     val >= 0; val -= DW9714_CTRL_STEPS) {
+			ret = dw9714_i2c_write(client,
+					       DW9714_VAL(val, DW9714_DEFAULT_S));
+			if (ret)
+				dev_err_once(dev, "%s I2C failure: %d", __func__, ret);
+			usleep_range(DW9714_CTRL_DELAY_US, DW9714_CTRL_DELAY_US + 10);
+		}
 	}
 
 	ret = dw9714_power_down(dw9714_dev);
@@ -299,15 +318,17 @@ static int __maybe_unused dw9714_vcm_resume(struct device *dev)
 		return ret;
 	}
 
-	for (val = dw9714_dev->current_val % DW9714_CTRL_STEPS;
-	     val < dw9714_dev->current_val + DW9714_CTRL_STEPS - 1;
-	     val += DW9714_CTRL_STEPS) {
-		ret = dw9714_i2c_write(client,
-				       DW9714_VAL(val, DW9714_DEFAULT_S));
-		if (ret)
-			dev_err_ratelimited(dev, "%s I2C failure: %d",
-					    __func__, ret);
-		usleep_range(DW9714_CTRL_DELAY_US, DW9714_CTRL_DELAY_US + 10);
+	if (dw9714_dev->current_val > 0) {
+		for (val = dw9714_dev->current_val % DW9714_CTRL_STEPS;
+		     val < dw9714_dev->current_val + DW9714_CTRL_STEPS - 1;
+		     val += DW9714_CTRL_STEPS) {
+			ret = dw9714_i2c_write(client,
+					       DW9714_VAL(val, DW9714_DEFAULT_S));
+			if (ret)
+				dev_err_ratelimited(dev, "%s I2C failure: %d",
+						    __func__, ret);
+			usleep_range(DW9714_CTRL_DELAY_US, DW9714_CTRL_DELAY_US + 10);
+		}
 	}
 
 	return 0;
