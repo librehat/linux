@@ -12,6 +12,7 @@
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/processor.h>
 #include <linux/regulator/consumer.h>
 #include <linux/timer.h>
@@ -28,28 +29,37 @@ struct sprd_glue {
 	struct clk *clk;
 	enum usb_role role;
 	enum usb_role role_suspended;
+	bool suspended;
+	bool clk_enabled;
+	bool rpm_active;
 	struct mutex role_lock;
 	struct usb_role_switch *role_sw;
 	struct regulator *vbus;
 };
 
-static int sprd_otg_switch_set(struct sprd_glue *glue, enum usb_role role)
+static int __sprd_otg_switch_set_locked(struct sprd_glue *glue,
+					enum usb_role role)
 {
 	struct musb *musb = glue->musb;
 	unsigned long flags;
 	u8 devctl, power;
 	int ret;
 
-	mutex_lock(&glue->role_lock);
+	lockdep_assert_held(&glue->role_lock);
 
-	if (role == glue->role) {
-		mutex_unlock(&glue->role_lock);
+	if (role == glue->role)
 		return 0;
+
+	if (role != USB_ROLE_NONE && !glue->rpm_active) {
+		ret = pm_runtime_resume_and_get(musb->controller);
+		if (ret < 0)
+			return ret;
+		glue->rpm_active = true;
 	}
 
-	devctl = musb_readb(musb->mregs, MUSB_DEVCTL);
-
 	if (glue->role != USB_ROLE_NONE) {
+		devctl = musb_readb(musb->mregs, MUSB_DEVCTL);
+
 		/*
 		 * Detach before dropping session / PHY power: an out-of-band
 		 * TCPM switch or system suspend (after MUSB IRQs are masked)
@@ -124,15 +134,46 @@ static int sprd_otg_switch_set(struct sprd_glue *glue, enum usb_role role)
 		break;
 	case USB_ROLE_NONE:
 	default:
+		/*
+		 * Let musb_pm_runtime_check_session() observe SESSION=0 and
+		 * drop any session runtime PM reference it acquired.
+		 */
+		schedule_delayed_work(&musb->irq_work, 0);
+		if (glue->rpm_active) {
+			glue->rpm_active = false;
+			pm_runtime_put_autosuspend(musb->controller);
+		}
 		/* keep phy turned off */
 		break;
 	}
 
 	glue->role = role;
 
+	return 0;
+}
+
+static int sprd_otg_switch_set(struct sprd_glue *glue, enum usb_role role)
+{
+	int ret;
+
+	mutex_lock(&glue->role_lock);
+
+	/*
+	 * TCPM (sc2730-pd) runs on an unfreezable kthread worker and may fire
+	 * role switches while MUSB is suspended and clock-gated. Defer them
+	 * until sprd_musb_complete().
+	 */
+	if (glue->suspended) {
+		glue->role_suspended = role;
+		mutex_unlock(&glue->role_lock);
+		return 0;
+	}
+
+	ret = __sprd_otg_switch_set_locked(glue, role);
+
 	mutex_unlock(&glue->role_lock);
 
-	return 0;
+	return ret;
 }
 
 static int musb_usb_role_sx_set(struct usb_role_switch *sw, enum usb_role role)
@@ -143,8 +184,13 @@ static int musb_usb_role_sx_set(struct usb_role_switch *sw, enum usb_role role)
 static enum usb_role musb_usb_role_sx_get(struct usb_role_switch *sw)
 {
 	struct sprd_glue *glue = usb_role_switch_get_drvdata(sw);
+	enum usb_role role;
 
-	return glue->role;
+	mutex_lock(&glue->role_lock);
+	role = glue->suspended ? glue->role_suspended : glue->role;
+	mutex_unlock(&glue->role_lock);
+
+	return role;
 }
 
 static int sprd_otg_switch_init(struct sprd_glue *glue)
@@ -246,7 +292,12 @@ static int sprd_musb_exit(struct musb *musb)
 	if (glue->role_sw)
 		sprd_otg_switch_exit(glue);
 	phy_exit(glue->phy);
-	clk_disable_unprepare(glue->clk);
+	mutex_lock(&glue->role_lock);
+	if (glue->clk_enabled) {
+		clk_disable_unprepare(glue->clk);
+		glue->clk_enabled = false;
+	}
+	mutex_unlock(&glue->role_lock);
 
 	return 0;
 }
@@ -485,6 +536,7 @@ static int sprd_musb_probe(struct platform_device *pdev)
 	ret = clk_prepare_enable(glue->clk);
 	if (ret)
 		return ret;
+	glue->clk_enabled = true;
 
 	pinfo = sprd_dev_info;
 	pinfo.parent = dev;
@@ -506,6 +558,7 @@ static int sprd_musb_probe(struct platform_device *pdev)
 
 err_device_register:
 	clk_disable_unprepare(glue->clk);
+	glue->clk_enabled = false;
 
 	return ret;
 }
@@ -527,12 +580,18 @@ static int sprd_musb_suspend(struct device *dev)
 	struct sprd_glue *glue = dev_get_drvdata(dev);
 	int ret = 0;
 
+	mutex_lock(&glue->role_lock);
+	glue->role_suspended = glue->role;
 	if (glue->musb && glue->role != USB_ROLE_NONE) {
-		glue->role_suspended = glue->role;
-		ret = sprd_otg_switch_set(glue, USB_ROLE_NONE);
-		if (ret)
+		ret = __sprd_otg_switch_set_locked(glue, USB_ROLE_NONE);
+		if (ret) {
+			glue->role_suspended = USB_ROLE_NONE;
+			mutex_unlock(&glue->role_lock);
 			return ret;
+		}
 	}
+	glue->suspended = true;
+	mutex_unlock(&glue->role_lock);
 
 	if (glue->musb) {
 		struct musb *musb = glue->musb;
@@ -547,7 +606,12 @@ static int sprd_musb_suspend(struct device *dev)
 		timer_delete_sync(&musb->otg_timer);
 	}
 
-	clk_disable_unprepare(glue->clk);
+	mutex_lock(&glue->role_lock);
+	if (glue->clk_enabled) {
+		clk_disable_unprepare(glue->clk);
+		glue->clk_enabled = false;
+	}
+	mutex_unlock(&glue->role_lock);
 
 	return 0;
 }
@@ -555,23 +619,52 @@ static int sprd_musb_suspend(struct device *dev)
 static int sprd_musb_resume(struct device *dev)
 {
 	struct sprd_glue *glue = dev_get_drvdata(dev);
-	enum usb_role role = glue->role_suspended;
-	int ret;
+	int ret = 0;
 
-	ret = clk_prepare_enable(glue->clk);
-	if (ret)
-		return ret;
+	mutex_lock(&glue->role_lock);
+	if (!glue->clk_enabled) {
+		ret = clk_prepare_enable(glue->clk);
+		if (!ret)
+			glue->clk_enabled = true;
+	}
+	/*
+	 * Keep glue->suspended set until sprd_musb_complete() so neither
+	 * sc2730-pd nor child musb_resume() races role restoration.
+	 */
+	mutex_unlock(&glue->role_lock);
 
-	if (role == USB_ROLE_NONE)
-		return 0;
-
-	glue->role_suspended = USB_ROLE_NONE;
-
-	return sprd_otg_switch_set(glue, role);
+	return ret;
 }
 
-static DEFINE_SIMPLE_DEV_PM_OPS(sprd_musb_pm_ops, sprd_musb_suspend,
-				sprd_musb_resume);
+static void sprd_musb_complete(struct device *dev)
+{
+	struct sprd_glue *glue = dev_get_drvdata(dev);
+	enum usb_role role;
+	int ret;
+
+	mutex_lock(&glue->role_lock);
+	if (!glue->suspended) {
+		mutex_unlock(&glue->role_lock);
+		return;
+	}
+
+	role = glue->role_suspended;
+	glue->role_suspended = USB_ROLE_NONE;
+	glue->suspended = false;
+
+	if (glue->musb && glue->clk_enabled && role != USB_ROLE_NONE) {
+		ret = __sprd_otg_switch_set_locked(glue, role);
+		if (ret)
+			dev_err(dev, "failed to restore USB role %d: %d\n",
+				role, ret);
+	}
+	mutex_unlock(&glue->role_lock);
+}
+
+static const struct dev_pm_ops sprd_musb_pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(sprd_musb_suspend, sprd_musb_resume)
+	.complete = pm_sleep_ptr(sprd_musb_complete),
+};
 
 #ifdef CONFIG_OF
 static const struct of_device_id sprd_musb_match[] = {
