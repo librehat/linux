@@ -3564,6 +3564,34 @@ static void pre_btwifi_download_sdio(struct work_struct *work)
 	}
 }
 
+#ifdef CONFIG_SPRD_BOARD
+static void wcn_pmic_set_bound_reg(const char *name,
+				   const struct wcn_pmic_bound_reg *r,
+				   bool bound)
+{
+	unsigned int readback = 0;
+	u32 val;
+	int ret;
+
+	if (!marlin_dev || !marlin_dev->pmic_regmap || !r->valid)
+		return;
+
+	val = bound ? r->en_val : r->dis_val;
+	ret = regmap_update_bits(marlin_dev->pmic_regmap,
+				 r->reg, r->mask, val);
+	if (ret) {
+		WCN_INFO("%s: %s=%u reg=0x%x write err=%d\n",
+			 __func__, name, bound, r->reg, ret);
+		return;
+	}
+
+	ret = regmap_read(marlin_dev->pmic_regmap, r->reg, &readback);
+	WCN_INFO("%s: %s=%u reg=0x%x mask=0x%x val=0x%x readback=0x%x%s\n",
+		 __func__, name, bound, r->reg, r->mask, val, readback,
+		 ret ? " (read err)" : "");
+}
+#endif
+
 /* for example: wifipa bound XTLEN3 */
 static int pmic_bound_xtl_assert(unsigned int enable)
 {
@@ -3580,42 +3608,10 @@ static int pmic_bound_xtl_assert(unsigned int enable)
 	WCN_INFO("after XTL_EN10 =0x%x\n", val);
 #endif
 #ifdef CONFIG_SPRD_BOARD
-	if (marlin_dev && marlin_dev->pmic_regmap) {
-		const struct {
-			const char *name;
-			const struct wcn_pmic_bound_reg *entry;
-		} regs[] = {
-			{ "avdd12-parent-bound-chip", &marlin_dev->avdd12_parent_bound },
-			{ "avdd12-bound-wbreq", &marlin_dev->avdd12_bound_wbreq },
-			{ "avdd33-bound-wbreq", &marlin_dev->avdd33_bound_wbreq },
-		};
-		int i;
-
-		for (i = 0; i < ARRAY_SIZE(regs); i++) {
-			const struct wcn_pmic_bound_reg *r = regs[i].entry;
-			unsigned int readback = 0;
-			int ret;
-
-			if (!r->valid)
-				continue;
-
-			ret = regmap_update_bits(marlin_dev->pmic_regmap,
-						 r->reg, r->mask,
-						 enable ? r->en_val : r->dis_val);
-			if (ret) {
-				WCN_INFO("%s:%u %s reg=0x%x write err=%d\n",
-					 __func__, enable, regs[i].name,
-					 r->reg, ret);
-				continue;
-			}
-			ret = regmap_read(marlin_dev->pmic_regmap,
-					  r->reg, &readback);
-			WCN_INFO("%s:%u %s reg=0x%x mask=0x%x val=0x%x readback=0x%x%s\n",
-				 __func__, enable, regs[i].name, r->reg, r->mask,
-				 enable ? r->en_val : r->dis_val, readback,
-				 ret ? " (read err)" : "");
-		}
-	}
+	wcn_pmic_set_bound_reg("avdd12-bound-wbreq",
+			       &marlin_dev->avdd12_bound_wbreq, !!enable);
+	wcn_pmic_set_bound_reg("avdd33-bound-wbreq",
+			       &marlin_dev->avdd33_bound_wbreq, !!enable);
 #endif
 	return 0;
 }
@@ -3703,6 +3699,10 @@ int chip_power_on(int subsys)
 	marlin_chip_en(true, false);
 	msleep(20);
 	chip_reset_release(1);
+#ifdef CONFIG_SPRD_BOARD
+	wcn_pmic_set_bound_reg("avdd12-parent-bound-chip",
+			       &marlin_dev->avdd12_parent_bound, false);
+#endif
 	marlin_analog_power_enable(true);
 	wifipa_enable(1);
 	sprdwcn_bus_driver_register();
@@ -3737,7 +3737,12 @@ static int chip_power_off(int subsys)
 	marlin_clk_enable(false);
 	marlin_chip_en(false, false);
 	marlin_digital_power_enable(false);
+	pmic_bound_xtl_assert(0);
 	marlin_analog_power_enable(false);
+#ifdef CONFIG_SPRD_BOARD
+	wcn_pmic_set_bound_reg("avdd12-parent-bound-chip",
+			       &marlin_dev->avdd12_parent_bound, true);
+#endif
 	chip_reset_release(0);
 	marlin_dev->wifi_need_download_ini_flag = 0;
 	marlin_dev->power_state = 0;
@@ -4137,6 +4142,10 @@ out:
 	marlin_clk_enable(false);
 	marlin_digital_power_enable(false);
 	marlin_analog_power_enable(false);
+#ifdef CONFIG_SPRD_BOARD
+	wcn_pmic_set_bound_reg("avdd12-parent-bound-chip",
+			       &marlin_dev->avdd12_parent_bound, true);
+#endif
 	marlin_avdd18_dcxo_enable(false);
 	marlin_chip_en(false, false);
 	chip_reset_release(0);
@@ -4531,6 +4540,10 @@ static int marlin_remove(struct platform_device *pdev)
 		WCN_INFO("marlin some subsys power is on, warning!\n");
 		wifipa_enable(0);
 		pmic_bound_xtl_assert(0);
+#ifdef CONFIG_SPRD_BOARD
+		wcn_pmic_set_bound_reg("avdd12-parent-bound-chip",
+				       &marlin_dev->avdd12_parent_bound, true);
+#endif
 		marlin_chip_en(false, false);
 	}
 	wcn_bus_deinit();
@@ -4563,6 +4576,10 @@ static void marlin_shutdown(struct platform_device *pdev)
 		WCN_INFO("marlin some subsys power is on, warning!\n");
 		wifipa_enable(0);
 		pmic_bound_xtl_assert(0);
+#ifdef CONFIG_SPRD_BOARD
+		wcn_pmic_set_bound_reg("avdd12-parent-bound-chip",
+				       &marlin_dev->avdd12_parent_bound, true);
+#endif
 		marlin_chip_en(false, false);
 	}
 
