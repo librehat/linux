@@ -5,6 +5,8 @@
  * Based on mtk-pm-domains.c
  * Copyright (c) 2020 Collabora Ltd.
  */
+#include <linux/bits.h>
+#include <linux/delay.h>
 #include <linux/init.h>
 #include <linux/mfd/syscon.h>
 #include <linux/of.h>
@@ -31,6 +33,26 @@ struct sprd_pmu {
 
 #define to_sprd_pmu_domain(gpd) container_of(gpd, struct sprd_pmu_domain, genpd)
 
+static void sprd_pmu_wait_status(struct sprd_pmu_domain *pd, u32 expected_state)
+{
+	u32 mask = pd->data->pwr_status_mask;
+	u32 target, val = 0;
+	int ret;
+
+	if (!mask) {
+		msleep(50);
+		return;
+	}
+
+	target = (expected_state << __ffs(mask)) & mask;
+	ret = regmap_read_poll_timeout(pd->pmu->base, pd->data->pwr_status_offs,
+				       val, (val & mask) == target, 300, 50000);
+	if (ret)
+		dev_warn(pd->pmu->dev,
+			 "domain '%s' timed out waiting for state 0x%x (status=0x%08x)\n",
+			 pd->data->name, expected_state, val);
+}
+
 static int sprd_pmu_power_on(struct generic_pm_domain *genpd)
 {
 	struct sprd_pmu_domain *pd = to_sprd_pmu_domain(genpd);
@@ -38,13 +60,14 @@ static int sprd_pmu_power_on(struct generic_pm_domain *genpd)
 
 	if (SPRD_PD_CAPS(pd, SPRD_PD_SHUTDOWN))
 		regmap_write(pmu->base, pd->data->pd_cfg_offs + 0x2000,
-			     SPRD_PMU_FORCE_SHUTDOWN_MASK);
+			     SPRD_PMU_FORCE_SHUTDOWN_MASK |
+			     SPRD_PMU_AUTO_SHUTDOWN_MASK);
 
 	if (pd->data->force_deep_sleep_offs)
 		regmap_write(pmu->base, pd->data->force_deep_sleep_offs + 0x2000,
 			     pd->data->force_deep_sleep_mask);
 
-	msleep(50);
+	sprd_pmu_wait_status(pd, SPRD_PMU_PWR_STATUS_ON);
 
 	return 0;
 }
@@ -58,11 +81,86 @@ static int sprd_pmu_power_off(struct generic_pm_domain *genpd)
 		regmap_write(pmu->base, pd->data->force_deep_sleep_offs + 0x1000,
 			     pd->data->force_deep_sleep_mask);
 
-	if (SPRD_PD_CAPS(pd, SPRD_PD_SHUTDOWN))
+	if (SPRD_PD_CAPS(pd, SPRD_PD_SHUTDOWN)) {
+		regmap_write(pmu->base, pd->data->pd_cfg_offs + 0x2000,
+			     SPRD_PMU_AUTO_SHUTDOWN_MASK);
 		regmap_write(pmu->base, pd->data->pd_cfg_offs + 0x1000,
 			     SPRD_PMU_FORCE_SHUTDOWN_MASK);
+	}
 
-	msleep(50);
+	sprd_pmu_wait_status(pd, SPRD_PMU_PWR_STATUS_OFF);
+
+	return 0;
+}
+
+static int sprd_pmu_park_idle_sp_sys(struct sprd_pmu *pmu)
+{
+	const struct sprd_pmu_sp_sleep_data *sp = pmu->soc_data->sp_sleep;
+	struct regmap *aon_apb;
+	u32 corereset = 0;
+	u32 cfg_before = 0, ctrl_before = 0, sts_before = 0;
+	u32 cfg_after = 0, ctrl_after = 0, sts_after = 0;
+	int ret;
+
+	if (!sp)
+		return 0;
+
+	aon_apb = syscon_regmap_lookup_by_phandle(pmu->dev->of_node,
+						  "sprd,syscon-aon-apb");
+	if (IS_ERR(aon_apb)) {
+		ret = PTR_ERR(aon_apb);
+		if (ret == -ENODEV || ret == -ENOENT)
+			return 0;
+		if (ret == -EPROBE_DEFER)
+			return ret;
+		dev_warn(pmu->dev,
+			 "failed to get aon-apb syscon for SP_SYS sleep: %d\n",
+			 ret);
+		return 0;
+	}
+
+	ret = regmap_read(aon_apb, sp->aon_corereset_offs, &corereset);
+	if (ret) {
+		dev_warn(pmu->dev,
+			 "failed to read SP_SYS corereset reg 0x%x: %d\n",
+			 sp->aon_corereset_offs, ret);
+		return 0;
+	}
+
+	if (!(corereset & sp->aon_corereset_mask)) {
+		dev_info(pmu->dev,
+			 "SP_SYS running (corereset=0x%08x), leaving sleep control to firmware\n",
+			 corereset);
+		return 0;
+	}
+
+	regmap_read(aon_apb, sp->aon_cfg_bus_offs, &cfg_before);
+	regmap_read(pmu->base, sp->pmu_sleep_ctrl_offs, &ctrl_before);
+	regmap_read(pmu->base, sp->pmu_sleep_status_offs, &sts_before);
+
+	regmap_set_bits(aon_apb, sp->aon_cfg_bus_offs,
+			sp->aon_cfg_bus_sleep_mask);
+	regmap_write(pmu->base, sp->pmu_sleep_ctrl_offs + 0x1000,
+		     sp->pmu_force_deep_sleep_mask);
+
+	ret = regmap_read_poll_timeout(pmu->base, sp->pmu_sleep_status_offs,
+				       sts_after,
+				       !(sts_after & sp->pmu_sleep_status_mask),
+				       200, 10000);
+
+	regmap_read(aon_apb, sp->aon_cfg_bus_offs, &cfg_after);
+	regmap_read(pmu->base, sp->pmu_sleep_ctrl_offs, &ctrl_after);
+
+	if (ret || !(ctrl_after & sp->pmu_deep_sleep_status_mask))
+		dev_warn(pmu->dev,
+			 "SP_SYS deep-sleep incomplete (ret=%d): cfg_bus 0x%08x->0x%08x sleep_ctrl 0x%08x->0x%08x sleep_status 0x%08x->0x%08x\n",
+			 ret, cfg_before, cfg_after, ctrl_before, ctrl_after,
+			 sts_before, sts_after);
+	else
+		dev_info(pmu->dev,
+			 "SP_SYS parked in deep sleep: cfg_bus 0x%08x->0x%08x sleep_ctrl 0x%08x->0x%08x sleep_status 0x%08x->0x%08x\n",
+			 cfg_before, cfg_after, ctrl_before, ctrl_after,
+			 sts_before, sts_after);
 
 	return 0;
 }
@@ -269,6 +367,10 @@ static int sprd_pmu_probe(struct platform_device *pdev)
 		dev_err(dev, "no regmap available\n");
 		return PTR_ERR(pmu->base);
 	}
+
+	ret = sprd_pmu_park_idle_sp_sys(pmu);
+	if (ret)
+		return ret;
 
 	ret = -ENODEV;
 	for_each_available_child_of_node(np, node) {
