@@ -650,6 +650,7 @@
 
 			pmu: power-controller {
 				compatible = "sprd,ums512-power-controller";
+				sprd,syscon-aon-apb = <&aon_apb_regs>;
 				#address-cells = <1>;
 				#size-cells = <0>;
 				#power-domain-cells = <1>;
